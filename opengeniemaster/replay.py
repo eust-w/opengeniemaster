@@ -59,6 +59,8 @@ def replay(events: list[dict[str, Any]], *, scenario: str, seed: int = 0, memory
                       events=EventLog())
     creates = [e["data"] for e in events if e.get("type") == "task" and e["data"].get("action") == "create"]
     total = adapter.remaining()
+    if not creates:  # an empty or unrelated log must not count as a passing regression test
+        return ReplayReport(False, 0, 0, total, "the event log records no task to replay")
     statuses = []
     try:
         for spec in creates:

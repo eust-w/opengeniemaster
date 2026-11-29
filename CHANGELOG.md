@@ -25,6 +25,10 @@ This file records every notable change to OpenGenieMaster. The format follows [K
 
 ### Fixed
 
+- `ogm replay` reported success for a missing or empty event log, so a regression test could pass without testing anything. A missing log is now an error, and a log that records no task fails the replay. `ogm dataset` also rejects a missing log.
+- Wrong arguments and bad input (unknown scenario or domain, a missing or malformed fleet file, an unreadable event log, the Anthropic SDK not installed) ended in a Python traceback. The CLI now prints one `error:` line and exits with 1; set `OGM_DEBUG=1` for the traceback. Ctrl-C and a closed output pipe exit quietly.
+- Fleet files are validated up front: a robot without `robot_id`, `model` or `endpoint`, and duplicate robot ids, are reported with the file and position.
+- `--trials`, `--rounds`, `--hours`, `--max-turns`, `--min-support` and `--limit` reject zero and negative values (`ogm demo --trials 0` used to crash).
 - A safety stop that failed to reach the robot was silently ignored.
 - Malformed JSON from a robot service crashed `state()`; it is now reported as an adapter error.
 - Robot service: bearer tokens are compared in constant time, bodies over 8 MiB get 413, an invalid `Content-Length` gets 400 instead of an exception, and bodies from unauthenticated clients are not parsed. It warns when listening beyond localhost without a token.

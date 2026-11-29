@@ -71,7 +71,20 @@ def harness_from_fleet_file(path: str | Path, *, state_dir: str | Path | None = 
     """
     import os
 
-    spec = json.loads(Path(path).read_text(encoding="utf-8"))
+    try:
+        spec = json.loads(Path(path).read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{path}: not valid JSON ({exc})") from None
+    if not isinstance(spec, dict) or not isinstance(spec.get("robots", []), list):
+        raise ValueError(f"{path}: expected an object with a 'robots' list")
+    seen: set[str] = set()
+    for i, row in enumerate(spec.get("robots", [])):
+        missing = [k for k in ("robot_id", "model", "endpoint") if not (isinstance(row, dict) and row.get(k))]
+        if missing:
+            raise ValueError(f"{path}: robots[{i}] is missing {', '.join(missing)}")
+        if row["robot_id"] in seen:
+            raise ValueError(f"{path}: duplicate robot_id '{row['robot_id']}'")
+        seen.add(row["robot_id"])
     base = Path(path).parent
     records_path = base / spec["records"] if isinstance(spec.get("records"), str) else None
     records = BusinessRecords.from_dict(json.loads(records_path.read_text(encoding="utf-8"))) if records_path else BusinessRecords()

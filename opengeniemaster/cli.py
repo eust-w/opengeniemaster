@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import logging
 import sys
@@ -12,6 +13,28 @@ from typing import Any
 from . import __version__
 
 DEFAULT_STATE = ".ogm"
+
+
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {value}")
+    return value
+
+
+def _positive_float(text: str) -> float:
+    value = float(text)
+    if value <= 0:
+        raise argparse.ArgumentTypeError(f"must be greater than 0, got {text}")
+    return value
+
+
+def _load_events(args: argparse.Namespace) -> list[dict[str, Any]]:
+    from .harness.events import EventLog
+
+    if not Path(args.events).is_file():
+        raise FileNotFoundError(2, "No such event log", args.events)
+    return EventLog.load(args.events, include_rotated=args.include_rotated)
 
 
 def _print(data: Any) -> None:
@@ -52,6 +75,7 @@ def cmd_demo(args: argparse.Namespace) -> int:
     from .runtime import harness_from_scenario
     from .sim.scenes import build
 
+    build(args.scenario, args.seed)  # fail on an unknown scenario before printing anything
     memory = MemoryStore(Path(args.state_dir) / "memory") if args.state_dir else MemoryStore()
     print(f"OpenGenieMaster {__version__} demo: scenario={args.scenario}, rounds={args.rounds}, trials/round={args.trials}")
     print("Each round runs the scenario with the scripted GenieMaster-style agent, then reflects into long-term memory.\n")
@@ -200,21 +224,19 @@ def cmd_reflect(args: argparse.Namespace) -> int:
 
 
 def cmd_replay(args: argparse.Namespace) -> int:
-    from .harness.events import EventLog
     from .replay import replay
 
-    report = replay(EventLog.load(args.events, include_rotated=args.include_rotated), scenario=args.scenario, seed=args.seed, memory_dir=args.memory_dir)
+    report = replay(_load_events(args), scenario=args.scenario, seed=args.seed, memory_dir=args.memory_dir)
     _print(report.to_dict())
     return 0 if report.ok else 1
 
 
 def cmd_dataset(args: argparse.Namespace) -> int:
     from .flywheel import export
-    from .harness.events import EventLog
     from .memory.store import TemporaryMemory
 
     records = TemporaryMemory(Path(args.memory_dir)).records if args.memory_dir else []
-    _print(export(EventLog.load(args.events, include_rotated=args.include_rotated), args.out, records=records, include_failures=not args.positives_only))
+    _print(export(_load_events(args), args.out, records=records, include_failures=not args.positives_only))
     return 0
 
 
@@ -282,8 +304,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("demo", help="run rounds of a scenario with reflection between rounds")
     sim_opts(sp)
-    sp.add_argument("--rounds", type=int, default=3)
-    sp.add_argument("--trials", type=int, default=5)
+    sp.add_argument("--rounds", type=_positive_int, default=3)
+    sp.add_argument("--trials", type=_positive_int, default=5)
     sp.add_argument("-v", "--verbose", action="store_true")
     sp.set_defaults(func=cmd_demo)
 
@@ -298,13 +320,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("goal", nargs="?", default=None)
     sp.add_argument("--model", default="claude-opus-5-5")
     sp.add_argument("--effort", default="high", choices=["low", "medium", "high", "xhigh", "max"])
-    sp.add_argument("--max-turns", type=int, default=60)
+    sp.add_argument("--max-turns", type=_positive_int, default=60)
     sp.set_defaults(func=cmd_agent)
 
     sp = sub.add_parser("bench", help="run simulation experiments")
     sp.add_argument("--experiment", default="overall", choices=["overall", "capabilities", "generalization", "memory", "deployment", "all"])
-    sp.add_argument("--trials", type=int, default=None)
-    sp.add_argument("--hours", type=float, default=None)
+    sp.add_argument("--trials", type=_positive_int, default=None)
+    sp.add_argument("--hours", type=_positive_float, default=None)
     sp.add_argument("--seed", type=int, default=0)
     sp.add_argument("--out", default=None, help="directory for JSON + Markdown results")
     sp.add_argument("-v", "--verbose", action="store_true")
@@ -317,12 +339,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--from-version", type=int, default=0)
     sp.add_argument("--to-version", type=int, default=None)
     sp.add_argument("--reason", default=None)
-    sp.add_argument("--limit", type=int, default=50)
+    sp.add_argument("--limit", type=_positive_int, default=50)
     sp.set_defaults(func=cmd_memory)
 
     sp = sub.add_parser("reflect", help="consolidate pending execution records into long-term memory")
     sp.add_argument("--state-dir", default=DEFAULT_STATE)
-    sp.add_argument("--min-support", type=int, default=2)
+    sp.add_argument("--min-support", type=_positive_int, default=2)
     sp.add_argument("--llm", action="store_true", help="reflect with Claude instead of the rule reflector")
     sp.add_argument("--model", default="claude-opus-5-5")
     sp.add_argument("--dry-run", action="store_true")
@@ -368,8 +390,29 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    import os
+
+    from .eep.errors import EEPError
+
     args = build_parser().parse_args(argv)
-    return int(args.func(args) or 0)
+    if os.environ.get("OGM_DEBUG"):
+        return int(args.func(args) or 0)
+    try:
+        return int(args.func(args) or 0)
+    except KeyboardInterrupt:
+        return 130
+    except BrokenPipeError:  # e.g. `ogm bench | head`
+        with contextlib.suppress(Exception):
+            sys.stdout = open(os.devnull, "w")  # noqa: SIM115 - keeps interpreter shutdown from flushing the dead pipe
+        return 141
+    except (OSError, ValueError, KeyError, RuntimeError, EEPError) as exc:
+        # Wrong arguments, missing files and malformed input should read as one line, not as a traceback.
+        message = exc.args[0] if isinstance(exc, KeyError) and exc.args else exc
+        if isinstance(exc, OSError) and exc.filename:
+            message = f"{exc.strerror}: {exc.filename}"
+        print(f"error: {message}", file=sys.stderr)
+        print("(set OGM_DEBUG=1 for the full traceback)", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -92,18 +92,15 @@ def check_fleet(report: DoctorReport, fleet_path: str | Path, *, timeout: float 
         report.add("fleet file", FAIL, f"{path} lists no robots")
         return
     for row in rows:
-        if row.get("token_env") and not os.environ.get(row["token_env"]):
+        if isinstance(row, dict) and row.get("token_env") and not os.environ.get(row["token_env"]):
             report.add(f"robot {row.get('robot_id', '?')}: token", WARN, f"environment variable {row['token_env']} is not set")
     try:
         harness = harness_from_fleet_file(path)  # no state dir: the doctor must not create task or memory files
     except Exception as exc:  # any malformed field ends the check with a readable message
-        report.add("fleet file", FAIL, f"{type(exc).__name__}: {exc}")
+        message = exc.args[0] if isinstance(exc, KeyError) and exc.args else exc
+        report.add("fleet file", FAIL, str(message))
         return
     report.add("fleet file", OK, f"{len(rows)} robots, domains: {', '.join(sorted(harness.domains))}")
-    ids = [row.get("robot_id") for row in rows]
-    dupes = sorted({i for i in ids if ids.count(i) > 1})
-    if dupes:
-        report.add("fleet file", FAIL, f"duplicate robot ids: {', '.join(map(str, dupes))}")
 
     robots = list(harness.fleet)
     for robot in robots:
