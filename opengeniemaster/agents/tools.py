@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from ..eep.errors import EEPError, InvalidRequest, ToolError
 from ..eep.schema import SchemaError, schema_for, validate
-from ..eep.types import ExecutionMode, ExecutionRequest, Feedback, Guidance
+from ..eep.types import ExecutionMode, ExecutionRequest, Feedback, Guidance, TaskStatus
 from ..harness.practice import capability_gaps, plan_practice
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -123,7 +123,15 @@ def _task_get(h: "Harness", a: dict[str, Any]) -> Any:
 
 
 def _task_list(h: "Harness", a: dict[str, Any]) -> Any:
-    return {"tasks": [t.summary() for t in h.list_tasks(a.get("status"))]}
+    out: dict[str, Any] = {"tasks": [t.summary() for t in h.list_tasks(a.get("status"))]}
+    archived = h.tasks.archived_count()
+    if archived:
+        out["archived"] = archived  # older finished tasks, not listed unless asked for
+    if a.get("include_archived"):
+        statuses = [TaskStatus(s) for s in a["status"]] if a.get("status") else None
+        rows = h.tasks.archived(statuses, int(a.get("limit", 50)))
+        out["archived_tasks"] = [t.summary() for t in rows]
+    return out
 
 
 def _task_update(h: "Harness", a: dict[str, Any]) -> Any:
@@ -246,8 +254,11 @@ def build_tools(harness: "Harness") -> list[Tool]:
         Tool("eep_task_get", "Continuity contract: task state (task_id, completed_steps, assigned_robot, pending_work, held_objects, "
              "dependencies), all steps, and task context (domain goal and limits, next steps, relevant long-term memory).",
              _obj({"task_id": S, "steps": B, "context": B}, ["task_id"]), _task_get, title="Get task", read_only=True),
-        Tool("eep_task_list", "List tasks, optionally filtered by status (active, paused, interrupted, completed, failed, cancelled).",
-             _obj({"status": {"type": "array", "items": S}}), _task_list, title="List tasks", read_only=True),
+        Tool("eep_task_list", "List tasks, optionally filtered by status (active, paused, interrupted, completed, failed, cancelled). "
+             "Older finished tasks are archived: 'archived' gives their count, include_archived=true adds the most recently archived "
+             "ones (up to limit, default 50) as archived_tasks. eep_task_get works for any task id, archived or not.",
+             _obj({"status": {"type": "array", "items": S}, "include_archived": B, "limit": {"type": "integer", "minimum": 1}}),
+             _task_list, title="List tasks", read_only=True),
         Tool("eep_task_update", "Change task state: pause, resume, interrupt, cancel, fail, complete, retry_step, skip_step, fail_step, reopen "
              "(comma-separated step ids), assign (step to robot), handoff (move a work item to another robot; force restarts it if the "
              "old robot holds its object), note.",

@@ -131,6 +131,8 @@ claude mcp add opengeniemaster -- ogm mcp --scenario restocking --state-dir .ogm
 
 `--state-dir .ogm` 会把长期记忆、任务状态和事件日志持久化，跨会话保留。
 
+接入真实机队时，`tasks.json` 只保留未完成的任务和最近结束的 20 个任务，更早结束的任务会移到 `tasks.archive.jsonl`，保存速度不随历史任务增多而变慢。归档的任务仍然查得到：`eep_task_get` 可按 ID 取回任意任务（取回后还能重新打开），`eep_task_list` 加 `include_archived=true` 可列出归档任务。
+
 ## 内置 Claude Agent
 
 不使用外部 Agent 时，可以让内置 Agent 直接用 Claude 驱动 Harness（需要 Anthropic Python SDK 和 API 凭据）：

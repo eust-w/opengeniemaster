@@ -5,15 +5,27 @@ which steps are completed, which robot each step is assigned to, what each
 robot is holding, which dependencies are still open and what work is
 pending, so that after an interruption (or a robot swap) the next invocation
 resumes at the next incomplete step instead of restarting the plan.
+
+A persistent store keeps the tasks that still matter in ``tasks.json`` (every
+unfinished task plus the ``keep_terminal`` most recently finished ones) and
+moves older finished tasks to the append-only ``tasks.archive.jsonl``, so
+that saving does not get slower as a deployment accumulates history.
+Archived tasks stay reachable: :meth:`TaskStore.get` restores one by id (and
+it can then be reopened like any other task), and :meth:`TaskStore.archived`
+lists them. Callers must look a task up by id for each operation instead of
+holding on to the object across saves.
 """
 
 from __future__ import annotations
 
+import json
+import logging
+import os
 import re
 from pathlib import Path
 from typing import Any, Iterable
 
-from .._util import IdFactory, read_json, write_json_atomic
+from .._util import IdFactory, file_lock, read_json, write_json_atomic
 from ..eep.errors import Conflict, InvalidRequest, NotFound
 from ..eep.types import (
     DONE_STEP_STATUSES,
@@ -25,23 +37,133 @@ from ..eep.types import (
     TaskStatus,
 )
 
+log = logging.getLogger(__name__)
+
+ARCHIVE_FILE = "tasks.archive.jsonl"
+DEFAULT_KEEP_TERMINAL = 20
+
 _REF = re.compile(r"^@([A-Za-z0-9_.:-]+)\.([A-Za-z0-9_]+)$")
 ACTIVE_STEP_STATUSES = frozenset({StepStatus.PENDING, StepStatus.READY, StepStatus.ASSIGNED, StepStatus.RUNNING, StepStatus.FAILED})
 
 
 class TaskStore:
-    def __init__(self, ids: IdFactory, path: Path | None = None) -> None:
+    def __init__(self, ids: IdFactory, path: Path | None = None, *, keep_terminal: int = DEFAULT_KEEP_TERMINAL) -> None:
         self.ids = ids
         self.path = path
+        self.keep_terminal = max(0, int(keep_terminal))
         self.tasks: dict[str, ContinuityState] = {}
+        # archive: task_id -> (byte offset of its latest line, status); filled lazily by _scan_archive
+        self._archive_index: dict[str, tuple[int, str]] = {}
+        self._archive_scanned = 0
+        self._restored: dict[str, str] = {}  # archived form of tasks brought back by get(), to skip rewriting unchanged ones
         if path is not None:
             for row in (read_json(path / "tasks.json", {}) or {}).get("tasks", []):
                 t = ContinuityState.from_dict(row)
                 self.tasks[t.task_id] = t
 
     def save(self) -> None:
-        if self.path is not None:
+        if self.path is None:
+            return
+        with file_lock(self.path / ".tasks.lock"):
+            # Archive first: after a crash between the two writes a task is in both files, and the live copy wins.
+            self._archive_cold()
             write_json_atomic(self.path / "tasks.json", {"tasks": [t.to_dict() for t in self.tasks.values()]})
+
+    # --------------------------------------------------------------- archive
+
+    @staticmethod
+    def _dump(task: ContinuityState) -> str:
+        return json.dumps(task.to_dict(), ensure_ascii=False, separators=(",", ":"), default=str)
+
+    def _archive_cold(self) -> None:
+        """Move finished tasks beyond the ``keep_terminal`` most recent ones to the archive file."""
+        assert self.path is not None
+        terminal = [t for t in self.tasks.values() if t.status in TERMINAL_TASK_STATUSES]
+        excess = len(terminal) - self.keep_terminal
+        if excess <= 0:
+            return
+        terminal.sort(key=lambda t: t.updated_at)  # stable: equal timestamps keep creation order
+        self._scan_archive()
+        pending = []
+        for task in terminal[:excess]:
+            text = self._dump(task)
+            if self._restored.pop(task.task_id, None) != text:  # new, or changed since it was restored
+                pending.append((task, text))
+            del self.tasks[task.task_id]
+        if not pending:
+            return
+        with (self.path / ARCHIVE_FILE).open("ab") as fh:
+            fh.seek(0, os.SEEK_END)
+            for task, text in pending:
+                offset = fh.tell()
+                fh.write(text.encode("utf-8") + b"\n")
+                self._archive_index.pop(task.task_id, None)  # the latest line wins and moves to the end
+                self._archive_index[task.task_id] = (offset, task.status.value)
+            self._archive_scanned = fh.tell()
+
+    def _scan_archive(self) -> None:
+        """Index archive lines written since the last scan (by this or another process)."""
+        if self.path is None:
+            return
+        file = self.path / ARCHIVE_FILE
+        try:
+            size = file.stat().st_size
+        except FileNotFoundError:
+            self._archive_index.clear()
+            self._archive_scanned = 0
+            return
+        if size < self._archive_scanned:  # replaced or truncated: start over
+            self._archive_index.clear()
+            self._archive_scanned = 0
+        if size == self._archive_scanned:
+            return
+        with file.open("rb") as fh:
+            fh.seek(self._archive_scanned)
+            while True:
+                offset = fh.tell()
+                line = fh.readline()
+                if not line.endswith(b"\n"):  # end of file, or a line another process is still writing
+                    break
+                self._archive_scanned = fh.tell()
+                try:
+                    row = json.loads(line)
+                    task_id, status = str(row["task_id"]), str(row.get("status", ""))
+                except (ValueError, KeyError, TypeError):
+                    log.warning("%s: skipping unreadable line at byte %d", file, offset)
+                    continue
+                self._archive_index.pop(task_id, None)
+                self._archive_index[task_id] = (offset, status)
+
+    def _read_archived(self, task_id: str) -> ContinuityState | None:
+        entry = self._archive_index.get(task_id)
+        if entry is None or self.path is None:
+            return None
+        with (self.path / ARCHIVE_FILE).open("rb") as fh:
+            fh.seek(entry[0])
+            return ContinuityState.from_dict(json.loads(fh.readline()))
+
+    def _restore(self, task_id: str) -> ContinuityState | None:
+        """Bring an archived task back into the live set (it is archived again once it is cold)."""
+        self._scan_archive()
+        task = self._read_archived(task_id)
+        if task is not None:
+            self.tasks[task_id] = task
+            self._restored[task_id] = self._dump(task)
+        return task
+
+    def archived_count(self) -> int:
+        self._scan_archive()
+        return sum(1 for task_id in self._archive_index if task_id not in self.tasks)
+
+    def archived(self, status: Iterable[TaskStatus] | None = None, limit: int | None = None) -> list[ContinuityState]:
+        """Archived tasks, most recently archived first. These are read-only copies; use :meth:`get` to change one."""
+        self._scan_archive()
+        wanted = {s.value for s in status} if status else None
+        ids = [task_id for task_id, (_, st) in reversed(self._archive_index.items())
+               if task_id not in self.tasks and (wanted is None or st in wanted)]
+        if limit is not None:
+            ids = ids[: max(0, int(limit))]
+        return [t for t in (self._read_archived(task_id) for task_id in ids) if t is not None]
 
     # ---------------------------------------------------------------- create
 
@@ -78,10 +200,12 @@ class TaskStore:
     # --------------------------------------------------------------- queries
 
     def get(self, task_id: str) -> ContinuityState:
-        try:
-            return self.tasks[task_id]
-        except KeyError:
-            raise NotFound(f"unknown task '{task_id}'") from None
+        task = self.tasks.get(task_id)
+        if task is None:
+            task = self._restore(task_id)
+        if task is None:
+            raise NotFound(f"unknown task '{task_id}'")
+        return task
 
     def list(self, status: Iterable[TaskStatus] | None = None) -> list[ContinuityState]:
         wanted = set(status) if status else None

@@ -11,6 +11,7 @@ This file records every notable change to OpenGenieMaster. The format follows [K
 - `ogm robot-service --token-env` (default `OGM_ROBOT_TOKEN`) so that the token does not appear in the process list.
 - Ruff lint configuration and a CI lint job.
 - Python 3.14 is tested in CI and listed in the package classifiers.
+- Task archive: a persistent task store keeps unfinished tasks and the 20 most recently finished ones in `tasks.json` and moves older finished tasks to the append-only `tasks.archive.jsonl` (`HarnessConfig.keep_terminal_tasks`). Saving no longer slows down with history (about 5 ms instead of 620 ms with 3,000 finished tasks). Archived tasks stay reachable: `eep_task_get` restores one by id, and `eep_task_list` reports their count and lists them with `include_archived`. Existing state directories are migrated on the first save.
 - Event log rotation: a persistent `events.jsonl` rotates at 64 MiB and keeps 5 backups; sequence numbers continue across rotations. `EventLog.load(..., include_rotated=True)` and `ogm replay` / `ogm dataset --include-rotated` read the rotated files too. The in-memory copy keeps at most 50,000 recent rows.
 
 ### Changed

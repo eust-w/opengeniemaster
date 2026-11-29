@@ -131,6 +131,8 @@ Have the agent read the MCP prompt `geniemaster_operator` (the full operating pr
 
 `--state-dir .ogm` keeps long-term memory, task state, and the event log across sessions.
 
+With a real fleet, `tasks.json` holds the unfinished tasks and the 20 most recently finished ones; older finished tasks move to `tasks.archive.jsonl`, so saving does not slow down as history accumulates. Archived tasks stay reachable: `eep_task_get` returns any task by id (and it can be reopened afterwards), and `eep_task_list` with `include_archived=true` lists them.
+
 ## Built-in Claude agent
 
 Without an external agent, the built-in agent drives the harness with Claude directly (needs the Anthropic SDK and API credentials):

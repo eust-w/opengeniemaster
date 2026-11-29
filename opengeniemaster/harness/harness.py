@@ -54,6 +54,7 @@ class HarnessConfig:
     evaluate_criteria: bool = True
     record_observations: bool = True
     max_suggestions: int = 3
+    keep_terminal_tasks: int = 20  # finished tasks kept in tasks.json; older ones move to tasks.archive.jsonl
 
 
 class Harness:
@@ -78,9 +79,9 @@ class Harness:
         self.ids = ids or IdFactory()
         self.events = events or EventLog(self.state_dir / "events.jsonl" if self.state_dir else None)
         # Simulated worlds restart empty, so their tasks are not persisted; real fleets keep continuity across restarts.
-        self.tasks = TaskStore(self.ids, self.state_dir if persist_tasks else None)
-        self.builder = GuidanceBuilder(self.memory.long_term)
         self.config = config or HarnessConfig()
+        self.tasks = TaskStore(self.ids, self.state_dir if persist_tasks else None, keep_terminal=self.config.keep_terminal_tasks)
+        self.builder = GuidanceBuilder(self.memory.long_term)
         self.counters: Counter[str] = Counter()
         self._last_obs: dict[str, Observation] = {}
         self._tried: dict[tuple[str, str], list[str]] = {}
@@ -156,9 +157,17 @@ class Harness:
     def get_task(self, task_id: str) -> ContinuityState:
         return self.tasks.get(task_id)
 
-    def list_tasks(self, status: Iterable[str] | None = None) -> list[ContinuityState]:
+    def list_tasks(self, status: Iterable[str] | None = None, *, include_archived: bool = False,
+                   archived_limit: int | None = None) -> list[ContinuityState]:
+        """Live tasks (unfinished and recently finished); with ``include_archived`` also older finished ones.
+
+        Archived tasks come back as read-only copies, most recently archived first, after the live ones.
+        """
         statuses = [TaskStatus(s) for s in status] if status else None
-        return self.tasks.list(statuses)
+        tasks = self.tasks.list(statuses)
+        if include_archived:
+            tasks += self.tasks.archived(statuses, archived_limit)
+        return tasks
 
     def ready_steps(self, task_id: str) -> list[StepState]:
         return self.tasks.ready_steps(self.tasks.get(task_id))
