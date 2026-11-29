@@ -10,12 +10,12 @@ robot or backend.
 
 from __future__ import annotations
 
-import copy
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
+from .._serde import clone
 from .._util import IdFactory
 from ..domain.base import DEFAULT_CRITERIA, Domain
 from ..eep.errors import Conflict, InvalidRequest, NotFound
@@ -409,7 +409,7 @@ class Harness:
     def execute(self, req: ExecutionRequest, *, evaluate_criteria: bool | None = None) -> Feedback:
         self.counters["execute"] += 1
         robot = self.fleet.get(req.robot_id)
-        req = copy.deepcopy(req)
+        req = clone(req)
         req.request_id = req.request_id or self.ids.make("req")
         task = self.tasks.get(req.task_id) if req.task_id else None
         step = task.step(req.step_id) if (task is not None and req.step_id) else None
@@ -464,7 +464,7 @@ class Harness:
             self._update_continuity(task, step, robot, req, fb)
         self._update_held(task, robot, req, fb)
         if task is not None:
-            fb.continuity = copy.deepcopy(task)
+            fb.continuity = clone(task)  # a snapshot: later task updates must not change returned feedback
         code = fb.failure_reason.code if fb.failure_reason else None
         key = (req.task_id or "", req.step_id or f"{req.robot_id}:{req.skill}")
         if req.recovery:
@@ -506,17 +506,27 @@ class Harness:
             self._detect_contradictions(task, step, req, fb)
         if req.memory:
             self.memory.long_term.record_use(req.memory, fb.success)
-        self.events.emit("execute", self.now(robot.robot_id), {
+        # The log keeps a task summary, not the full snapshot carried by the feedback: a snapshot per event
+        # would make the log grow with (events x steps), and tasks.json already holds the full state.
+        snapshot, fb.continuity = fb.continuity, None
+        try:
+            logged = fb.to_dict()
+        finally:
+            fb.continuity = snapshot
+        event: dict[str, Any] = {
             "robot_id": robot.robot_id,
             "key": _request_key(robot.robot_id, req),
             "skill": req.skill,
             "args": req.args,
             "request": req.to_dict(),
             "mode": mode.value,
-            "feedback": fb.to_dict(),
+            "feedback": logged,
             "raw_feedback": raw,
             "record_id": record.record_id,
-        })
+        }
+        if task is not None:
+            event["continuity"] = task.summary()
+        self.events.emit("execute", self.now(robot.robot_id), event)
         if task is not None:
             self.tasks.save()
         return fb

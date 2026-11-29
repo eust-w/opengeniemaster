@@ -263,6 +263,50 @@ class EventLogRotationTest(unittest.TestCase):
             self.assertTrue(rotated_paths(path))
 
 
+class SerdeFastPathTest(unittest.TestCase):
+    def _task(self):
+        h, sc = sim()
+        task = create_scenario_task(h, sc)
+        h.dispatch(task.task_id)
+        return h, h.get_task(task.task_id)
+
+    def test_clone_equals_deepcopy_and_shares_nothing(self):
+        import copy
+
+        from opengeniemaster._serde import clone
+
+        _, task = self._task()
+        task.held_objects["wh-01"] = "cola-330"
+        twin = clone(task)
+        self.assertEqual(twin, copy.deepcopy(task))
+        self.assertEqual(twin.to_dict(), task.to_dict())
+        twin.steps[0].args["sku"] = "changed"
+        twin.held_objects.clear()
+        twin.completed_steps.append("x")
+        self.assertNotEqual(task.steps[0].args.get("sku"), "changed")
+        self.assertEqual(task.held_objects, {"wh-01": "cola-330"})
+        self.assertNotIn("x", task.completed_steps)
+        self.assertIs(twin.status, task.status)  # enums are shared, not copied
+        self.assertEqual(clone({"a": (1, {2, 3}), "b": [None, 1.5, True]}), {"a": (1, {2, 3}), "b": [None, 1.5, True]})
+
+    def test_feedback_snapshot_is_independent_and_event_stays_compact(self):
+        h, task = self._task()
+        step = next(s for s in task.steps if s.assigned_robot)
+        plan = h.suggest_guidance(task.task_id, step.step_id, step.assigned_robot)
+        fb = h.execute(ExecutionRequest(robot_id=step.assigned_robot, skill=step.skill, args=plan["args"], task_id=task.task_id,
+                                        step_id=step.step_id))
+        self.assertIsNotNone(fb.continuity)
+        self.assertEqual(len(fb.continuity.steps), len(task.steps))  # the agent still gets the full snapshot
+        before = fb.continuity.to_dict()
+        h.update_task(task.task_id, "pause")
+        self.assertEqual(fb.continuity.to_dict(), before)  # later task changes do not leak into returned feedback
+        event = h.events.of_type("execute")[-1]["data"]
+        self.assertNotIn("continuity", event["feedback"])
+        self.assertEqual(event["continuity"]["task_id"], task.task_id)
+        self.assertNotIn("steps", event["continuity"])
+        json.dumps(event)  # still JSON-ready
+
+
 def _raw_server(response: bytes):
     """A one-shot TCP server that answers any request with ``response``."""
     try:

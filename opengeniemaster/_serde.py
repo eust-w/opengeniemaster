@@ -9,13 +9,14 @@ ones.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import enum
 import types
 import typing
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
-__all__ = ["SerdeError", "to_dict", "from_dict"]
+__all__ = ["SerdeError", "clone", "from_dict", "to_dict"]
 
 
 class SerdeError(ValueError):
@@ -33,25 +34,68 @@ def _hints(cls: type) -> dict[str, Any]:
     return hints
 
 
+_FIELDS: dict[type, tuple[str, ...] | None] = {}
+_ATOMS = (str, int, float, bool, type(None))
+
+
+def _field_names(cls: type) -> tuple[str, ...] | None:
+    """Field names of a dataclass type (None for anything else), cached per type."""
+    try:
+        return _FIELDS[cls]
+    except KeyError:
+        names = tuple(f.name for f in dataclasses.fields(cls)) if dataclasses.is_dataclass(cls) else None
+        _FIELDS[cls] = names
+        return names
+
+
 def to_dict(obj: Any, *, drop_none: bool = True) -> Any:
     """Convert dataclasses/enums/containers recursively to JSON-ready data."""
-    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+    cls = obj.__class__
+    if cls in _ATOMS:
+        return obj
+    names = _field_names(cls)
+    if names is not None:
         out: dict[str, Any] = {}
-        for f in dataclasses.fields(obj):
-            value = getattr(obj, f.name)
+        for name in names:
+            value = getattr(obj, name)
             if value is None and drop_none:
                 continue
-            out[f.name] = to_dict(value, drop_none=drop_none)
+            out[name] = value if value.__class__ in _ATOMS else to_dict(value, drop_none=drop_none)
         return out
     if isinstance(obj, enum.Enum):
         return obj.value
     if isinstance(obj, dict):
-        return {str(k): to_dict(v, drop_none=drop_none) for k, v in obj.items()}
+        return {str(k): v if v.__class__ in _ATOMS else to_dict(v, drop_none=drop_none) for k, v in obj.items()}
     if isinstance(obj, (set, frozenset)):
         return sorted(to_dict(v, drop_none=drop_none) for v in obj)
     if isinstance(obj, (list, tuple)):
-        return [to_dict(v, drop_none=drop_none) for v in obj]
+        return [v if v.__class__ in _ATOMS else to_dict(v, drop_none=drop_none) for v in obj]
     return obj
+
+
+def clone(obj: Any) -> Any:
+    """Independent copy of a protocol object tree.
+
+    Protocol objects are trees of dataclasses, enums and plain containers, so
+    the memo bookkeeping of :func:`copy.deepcopy` (which dominates its cost)
+    is not needed. Anything else is handed to ``deepcopy``.
+    """
+    cls = obj.__class__
+    if cls in _ATOMS or isinstance(obj, enum.Enum):
+        return obj
+    if cls is list:
+        return [clone(v) for v in obj]
+    if cls is dict:
+        return {k: clone(v) for k, v in obj.items()}
+    if cls is tuple:
+        return tuple(clone(v) for v in obj)
+    if cls is set:
+        return {clone(v) for v in obj}
+    if _field_names(cls) is not None and hasattr(obj, "__dict__"):
+        new = object.__new__(cls)
+        new.__dict__.update({k: clone(v) for k, v in obj.__dict__.items()})
+        return new
+    return copy.deepcopy(obj)
 
 
 def from_dict(cls: Any, data: Any) -> Any:

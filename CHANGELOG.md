@@ -10,11 +10,14 @@ This file records every notable change to OpenGenieMaster. The format follows [K
 - `ExecutionAdapter.health()` and a `retries` field per robot in fleet files.
 - `ogm robot-service --token-env` (default `OGM_ROBOT_TOKEN`) so that the token does not appear in the process list.
 - Ruff lint configuration and a CI lint job.
+- Python 3.14 is tested in CI and listed in the package classifiers.
 - Event log rotation: a persistent `events.jsonl` rotates at 64 MiB and keeps 5 backups; sequence numbers continue across rotations. `EventLog.load(..., include_rotated=True)` and `ogm replay` / `ogm dataset --include-rotated` read the rotated files too. The in-memory copy keeps at most 50,000 recent rows.
 
 ### Changed
 
 - `HttpAdapter` retries idempotent calls (observe, check, state, health, stop, resume) with exponential backoff on transport errors and 5xx answers; `execute` is never retried. `state` is cached for 0.5 s, so the harness clock no longer costs one HTTP request per robot per event.
+- `Harness.execute` is about 1.6x faster: serialization caches dataclass fields per type, and the task snapshot attached to feedback is made by a tree copy instead of `copy.deepcopy`. Results are unchanged.
+- `execute` events log a task summary under `continuity` instead of the full task snapshot inside `feedback`, which roughly halves the event log and stops it growing with the number of steps. Feedback returned to agents still carries the full snapshot; replay and dataset export are unaffected.
 - `ogm doctor` probes all robots concurrently, so unreachable robots no longer add up their timeouts.
 - The README PyPI badge no longer points at a package that has not been published.
 - `ExecutionAdapter.stop()` / `resume()` return whether the robot confirmed. `eep_robot_stop` reports `confirmed` and a warning when the stop was not confirmed (the robot stays blocked in the harness); an unconfirmed resume leaves the robot stopped.

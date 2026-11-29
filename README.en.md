@@ -6,7 +6,7 @@
 
 [![ci](https://github.com/eust-w/opengeniemaster/actions/workflows/ci.yml/badge.svg)](https://github.com/eust-w/opengeniemaster/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/badge/PyPI-not%20yet%20published-lightgrey)](#installation)
-[![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-blue)](https://github.com/eust-w/opengeniemaster/blob/main/pyproject.toml)
+[![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14-blue)](https://github.com/eust-w/opengeniemaster/blob/main/pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](https://github.com/eust-w/opengeniemaster/blob/main/LICENSE)
 
 **OpenGenieMaster** is an open, embodied continual harness for persistent multi-robot work — an independent, open-source re-implementation of [GenieMaster](https://genie-master.github.io/), the embodied agent framework that AgiBot announced on 2026-10-27.
