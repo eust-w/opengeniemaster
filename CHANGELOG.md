@@ -11,6 +11,7 @@ This file records every notable change to OpenGenieMaster. The format follows [K
 - `ogm robot-service --token-env` (default `OGM_ROBOT_TOKEN`) so that the token does not appear in the process list.
 - Ruff lint configuration and a CI lint job.
 - Python 3.14 is tested in CI and listed in the package classifiers.
+- Record compaction: after reflection, `records.jsonl` keeps the unreflected records and the 2,000 most recent reflected ones (`keep_reflected`) and moves older ones to the append-only `records.archive.jsonl`. With 100,000 records, start-up drops from 3.2 s to 0.12 s and memory from about 810 MB to 38 MB. Archived records are still found by id (so they keep counting as evidence and can be marked contradicted), `TemporaryMemory.iter_all()` and `query(include_archived=True)` read them, and `ogm dataset` includes them. Several processes can keep sharing the directory: the live file carries a generation header and a process that sees a new generation reloads it. `ogm memory compact` compacts on demand; existing directories are compacted on the next reflection.
 - Task archive: a persistent task store keeps unfinished tasks and the 20 most recently finished ones in `tasks.json` and moves older finished tasks to the append-only `tasks.archive.jsonl` (`HarnessConfig.keep_terminal_tasks`). Saving no longer slows down with history (about 5 ms instead of 620 ms with 3,000 finished tasks). Archived tasks stay reachable: `eep_task_get` restores one by id, and `eep_task_list` reports their count and lists them with `include_archived`. Existing state directories are migrated on the first save.
 - Event log rotation: a persistent `events.jsonl` rotates at 64 MiB and keeps 5 backups; sequence numbers continue across rotations. `EventLog.load(..., include_rotated=True)` and `ogm replay` / `ogm dataset --include-rotated` read the rotated files too. The in-memory copy keeps at most 50,000 recent rows.
 
@@ -25,6 +26,7 @@ This file records every notable change to OpenGenieMaster. The format follows [K
 
 ### Fixed
 
+- A line fragment left at the end of `records.jsonl`, `events.jsonl` or an archive by a writer that died mid-line swallowed the next appended line, and in `records.jsonl` made every later read fail. Appends now close off the fragment first, and unreadable lines are skipped with a warning.
 - `ogm replay` reported success for a missing or empty event log, so a regression test could pass without testing anything. A missing log is now an error, and a log that records no task fails the replay. `ogm dataset` also rejects a missing log.
 - Wrong arguments and bad input (unknown scenario or domain, a missing or malformed fleet file, an unreadable event log, the Anthropic SDK not installed) ended in a Python traceback. The CLI now prints one `error:` line and exits with 1; set `OGM_DEBUG=1` for the traceback. Ctrl-C and a closed output pipe exit quietly.
 - Fleet files are validated up front: a robot without `robot_id`, `model` or `endpoint`, and duplicate robot ids, are reported with the file and position.

@@ -657,7 +657,10 @@ class Harness:
             self.tasks.finish(task, step_id, success=True, t=t, result={"robot_id": rid, "rechecked": True})
             changed = "succeeded"
         elif not passed and step.status == StepStatus.SUCCEEDED:
-            recs = self.memory.temporary.query(task_id=task_id, step_id=step_id, success=True)
+            tmem = self.memory.temporary
+            # the step may have run long ago: fall back to archived records before giving up on the contradiction
+            recs = (tmem.query(task_id=task_id, step_id=step_id, success=True)
+                    or tmem.query(task_id=task_id, step_id=step_id, success=True, include_archived=True))
             if recs:
                 failed = next(r for r in results if not r.passed)
                 self.memory.temporary.mark_contradicted(recs[-1].record_id, f"close-range check failed: {failed.name}")

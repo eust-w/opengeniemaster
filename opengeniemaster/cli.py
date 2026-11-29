@@ -195,6 +195,9 @@ def cmd_memory(args: argparse.Namespace) -> int:
         elif args.action == "retire":
             lt.retire(args.entry_id, reason=args.reason or "retired by operator")
             _print({"version": lt.version, "retired": args.entry_id})
+        elif args.action == "compact":
+            moved = mem.temporary.compact(args.keep)
+            _print({"archived_now": moved, "archived_total": mem.temporary.archived_count, "live": len(mem.temporary.records)})
         elif args.action == "records":
             _print([r.brief() for r in mem.temporary.records[-args.limit:]])
     except KeyError as exc:
@@ -235,7 +238,7 @@ def cmd_dataset(args: argparse.Namespace) -> int:
     from .flywheel import export
     from .memory.store import TemporaryMemory
 
-    records = TemporaryMemory(Path(args.memory_dir)).records if args.memory_dir else []
+    records = list(TemporaryMemory(Path(args.memory_dir)).iter_all()) if args.memory_dir else []
     _print(export(_load_events(args), args.out, records=records, include_failures=not args.positives_only))
     return 0
 
@@ -333,12 +336,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_bench)
 
     sp = sub.add_parser("memory", help="inspect and manage long-term memory")
-    sp.add_argument("action", choices=["list", "show", "history", "diff", "rollback", "retire", "records"])
+    sp.add_argument("action", choices=["list", "show", "history", "diff", "rollback", "retire", "records", "compact"])
     sp.add_argument("--state-dir", default=DEFAULT_STATE)
     sp.add_argument("--entry-id", default=None)
     sp.add_argument("--from-version", type=int, default=0)
     sp.add_argument("--to-version", type=int, default=None)
     sp.add_argument("--reason", default=None)
+    sp.add_argument("--keep", type=int, default=None,
+                    help="memory compact: reflected records to keep in records.jsonl (default 2000); older ones are archived")
     sp.add_argument("--limit", type=_positive_int, default=50)
     sp.set_defaults(func=cmd_memory)
 

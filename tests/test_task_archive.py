@@ -118,6 +118,21 @@ class TaskArchiveTest(unittest.TestCase):
         with self.assertRaises(NotFound):
             fresh.get("task-half")
 
+    def test_fragment_in_the_archive_does_not_swallow_the_next_task(self):
+        store = self.store()
+        finished(store, 3)
+        store.save()
+        with (self.path / ARCHIVE_FILE).open("ab") as fh:
+            fh.write(b'{"task_id": "task-half", "goal": "being wri')  # a writer died mid-line
+        later = finished(store, 2, start=10)
+        with self.assertLogs("opengeniemaster.harness.continuity", level="WARNING"):
+            store.save()
+            fresh = self.store()
+            self.assertEqual(fresh.archived_count(), 3)
+        for task_id in store._archive_index:
+            self.assertEqual(fresh.get(task_id).task_id, task_id)
+        self.assertEqual(len(later), 2)
+
     def test_in_memory_store_keeps_everything(self):
         store = TaskStore(IdFactory(), None, keep_terminal=1)
         done = finished(store, 5)

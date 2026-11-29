@@ -20,12 +20,11 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 from pathlib import Path
 from typing import Any, Iterable
 
-from .._util import IdFactory, file_lock, read_json, write_json_atomic
+from .._util import IdFactory, file_lock, open_append, read_json, write_json_atomic
 from ..eep.errors import Conflict, InvalidRequest, NotFound
 from ..eep.types import (
     DONE_STEP_STATUSES,
@@ -92,8 +91,7 @@ class TaskStore:
             del self.tasks[task.task_id]
         if not pending:
             return
-        with (self.path / ARCHIVE_FILE).open("ab") as fh:
-            fh.seek(0, os.SEEK_END)
+        with open_append(self.path / ARCHIVE_FILE) as fh:
             for task, text in pending:
                 offset = fh.tell()
                 fh.write(text.encode("utf-8") + b"\n")

@@ -11,7 +11,7 @@ import random
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import IO, Any, Callable, Iterator
 
 try:  # POSIX advisory locks; on platforms without fcntl the lock is a no-op
     import fcntl
@@ -110,12 +110,31 @@ def write_json_atomic(path: str | os.PathLike[str], obj: Any) -> None:
         raise
 
 
-def append_jsonl(path: str | os.PathLike[str], obj: Any) -> None:
+def open_append(path: str | os.PathLike[str]) -> IO[bytes]:
+    """Open a line-oriented file for appending, positioned at its end.
+
+    A writer that died mid-line leaves a file without a trailing newline; the next line
+    would be glued onto that fragment and lost with it. The fragment is closed off first.
+    """
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    with p.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(obj, ensure_ascii=False, default=str))
-        fh.write("\n")
+    fh = p.open("a+b")
+    try:
+        size = fh.seek(0, os.SEEK_END)
+        if size:
+            fh.seek(size - 1)
+            if fh.read(1) != b"\n":
+                fh.write(b"\n")
+        fh.seek(0, os.SEEK_END)
+    except BaseException:
+        fh.close()
+        raise
+    return fh
+
+
+def append_jsonl(path: str | os.PathLike[str], obj: Any) -> None:
+    with open_append(path) as fh:
+        fh.write(json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8") + b"\n")
 
 
 def read_jsonl(path: str | os.PathLike[str]) -> list[Any]:

@@ -17,17 +17,22 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
+import os
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 from .._serde import from_dict, to_dict
-from .._util import append_jsonl, file_lock, read_json, read_jsonl, write_json_atomic
+from .._util import append_jsonl, file_lock, open_append, read_json, read_jsonl, write_json_atomic
 
 SCOPES = ("domain", "embodiment")
 KINDS = ("guidance", "criteria", "recovery", "coordination", "safety")
 WHEN_KEYS = ("domain", "skill", "robot_model", "features_all", "tags_any", "tags_all", "sku")
 
+
+log = logging.getLogger(__name__)
 
 @dataclass
 class ExecutionRecord:
@@ -162,20 +167,48 @@ class MemoryEntry:
         }
 
 
+RECORDS_ARCHIVE = "records.archive.jsonl"
+DEFAULT_KEEP_REFLECTED = 2000
+_HEADER_PREFIX = b'{"type": "header"'
+
+
 class TemporaryMemory:
     """Append-only execution records with a reflection cursor.
 
     With a state directory, every write takes a file lock and first reads
     lines appended by other processes, so several processes (an MCP server,
     ``ogm reflect``, a scheduler) can share one directory.
+
+    ``records.jsonl`` holds the records that still matter: everything not yet
+    reflected plus the ``keep_reflected`` most recent reflected records.
+    Older reflected records are moved to the append-only
+    ``records.archive.jsonl`` when the cursor advances, so that start-up time
+    and memory do not grow with the age of a deployment. Archived records
+    stay reachable by id (:meth:`get`, ``in``, :meth:`mark_contradicted`) and
+    through :meth:`iter_all`; :attr:`records`, :meth:`pending` and
+    :meth:`query` cover the live ones.
+
+    Positions are global: record ``n`` is the n-th record ever written, the
+    cursor counts reflected records, and ``len()`` counts all of them. The
+    live file starts with a header giving its generation and the number of
+    records archived before it; a process that sees another generation
+    reloads the file.
     """
 
-    def __init__(self, path: Path | None = None) -> None:
+    def __init__(self, path: Path | None = None, *, keep_reflected: int = DEFAULT_KEEP_REFLECTED) -> None:
         self.path = path
-        self.records: list[ExecutionRecord] = []
+        self.keep_reflected = max(0, int(keep_reflected))
+        self.records: list[ExecutionRecord] = []  # live records, global positions [base, base + len)
         self._index: dict[str, int] = {}
         self.cursor = 0
         self._offset = 0
+        self._base = 0
+        self._generation = 0
+        self._ino: int | None = None
+        # archive: record_id -> byte offset of its latest line; filled lazily
+        self._archive_index: dict[str, int] = {}
+        self._archive_contradictions: dict[str, str | None] = {}
+        self._archive_scanned = 0
         if path is not None:
             self._refresh()
             self._read_cursor()
@@ -184,6 +217,16 @@ class TemporaryMemory:
     def _file(self) -> Path:
         assert self.path is not None
         return self.path / "records.jsonl"
+
+    @property
+    def _archive_file(self) -> Path:
+        assert self.path is not None
+        return self.path / RECORDS_ARCHIVE
+
+    @property
+    def archived_count(self) -> int:
+        """Number of records moved out of the live file."""
+        return self._base
 
     def _lock(self):
         assert self.path is not None
@@ -205,26 +248,50 @@ class TemporaryMemory:
 
     def _refresh(self) -> None:
         """Read complete lines appended since the last read (by any process)."""
-        if self.path is None or not self._file.exists():
+        if self.path is None:
             return
-        with self._file.open("rb") as fh:
+        try:
+            fh = self._file.open("rb")
+        except FileNotFoundError:
+            return
+        with fh:
+            self._ino = os.fstat(fh.fileno()).st_ino
+            head = fh.readline(256)
+            generation = base = 0
+            if head.startswith(_HEADER_PREFIX) and head.endswith(b"\n"):
+                header = json.loads(head)
+                generation, base = int(header["generation"]), int(header["base"])
+            if generation != self._generation:  # another process compacted the file: start over on the new one
+                self.records, self._index, self._offset = [], {}, 0
+                self._generation, self._base = generation, base
             fh.seek(self._offset)
             data = fh.read()
         end = data.rfind(b"\n")
         if end < 0:
             return
         for line in data[: end + 1].splitlines():
-            if line.strip():
+            if not line.strip():
+                continue
+            try:
                 self._apply(json.loads(line))
+            except (ValueError, KeyError, TypeError) as exc:  # a fragment left by a writer that died mid-line
+                log.warning("%s: skipping unreadable line (%s)", self._file, exc)
         self._offset += end + 1
 
     def _maybe_refresh(self) -> None:
-        if self.path is not None and self._file.exists() and self._file.stat().st_size > self._offset:
+        if self.path is None:
+            return
+        try:
+            st = self._file.stat()
+        except FileNotFoundError:
+            return
+        if st.st_size != self._offset or st.st_ino != self._ino:
             self._refresh()
 
     def _read_cursor(self) -> None:
         state = read_json(self.path / "state.json", {}) if self.path is not None else {}
-        self.cursor = min(int((state or {}).get("cursor", self.cursor)), len(self.records))
+        cursor = int((state or {}).get("cursor", self.cursor))
+        self.cursor = min(max(cursor, self._base), self._base + len(self.records))
 
     def _append(self, row: dict[str, Any]) -> None:
         with self._lock():
@@ -245,14 +312,16 @@ class TemporaryMemory:
         if idx is None:
             self._maybe_refresh()
             idx = self._index.get(record_id)
-        return self.records[idx] if idx is not None else None
+        if idx is not None:
+            return self.records[idx]
+        return self._read_archived(record_id)
 
     def __contains__(self, record_id: str) -> bool:
         return self.get(record_id) is not None
 
     def __len__(self) -> int:
         self._maybe_refresh()
-        return len(self.records)
+        return self._base + len(self.records)
 
     def mark_contradicted(self, record_id: str, reason: str) -> bool:
         rec = self.get(record_id)
@@ -261,42 +330,178 @@ class TemporaryMemory:
         if self.path is None:
             rec.contradicted = True
             rec.contradiction = reason
-        else:
-            self._append({"type": "contradiction", "record_id": record_id, "reason": reason})
+            return True
+        row = {"type": "contradiction", "record_id": record_id, "reason": reason}
+        with self._lock():
+            self._refresh()  # the record may have been archived by another process since get()
+            if record_id in self._index:
+                append_jsonl(self._file, row)
+                self._refresh()
+            else:
+                append_jsonl(self._archive_file, row)
+                self._scan_archive()
         return True
 
     def pending(self) -> list[ExecutionRecord]:
         self._maybe_refresh()
         if self.path is not None:
             self._read_cursor()
-        return self.records[self.cursor:]
+        return self.records[self.cursor - self._base:]
 
     def advance(self, upto: int | None = None) -> None:
+        """Move the reflection cursor to global position ``upto`` (default: past every record)."""
+        total = self._base + len(self.records)
         if self.path is None:
-            self.cursor = len(self.records) if upto is None else max(self.cursor, min(upto, len(self.records)))
+            self.cursor = total if upto is None else max(self.cursor, min(upto, total))
             return
         with self._lock():
             self._refresh()
             self._read_cursor()
-            self.cursor = len(self.records) if upto is None else max(self.cursor, min(upto, len(self.records)))
+            total = self._base + len(self.records)
+            self.cursor = total if upto is None else max(self.cursor, min(upto, total))
             write_json_atomic(self.path / "state.json", {"cursor": self.cursor})
+            # Compact in batches: rewriting the live file on every pass would cost more than it saves.
+            if self.cursor - self._base >= self.keep_reflected + max(1, self.keep_reflected // 2):
+                self._compact()
+
+    # archive ------------------------------------------------------------------
+
+    def compact(self, keep_reflected: int | None = None) -> int:
+        """Archive reflected records beyond the most recent ``keep_reflected``; returns how many were moved."""
+        if self.path is None:
+            return 0
+        with self._lock():
+            self._refresh()
+            self._read_cursor()
+            return self._compact(keep_reflected)
+
+    def _compact(self, keep_reflected: int | None = None) -> int:
+        """Caller holds the lock and has refreshed."""
+        keep = self.keep_reflected if keep_reflected is None else max(0, int(keep_reflected))
+        count = (self.cursor - self._base) - keep
+        if count <= 0:
+            return 0
+        moved, kept = self.records[:count], self.records[count:]
+        # 1. Archive first and make it durable: after a crash before step 2 the records are in both files
+        #    (the live copy wins), never in neither.
+        self._scan_archive()
+        with open_append(self._archive_file) as fh:
+            for rec in moved:
+                offset = fh.tell()
+                fh.write(json.dumps({"type": "record", "data": rec.to_dict()}, ensure_ascii=False, default=str).encode("utf-8") + b"\n")
+                self._archive_index[rec.record_id] = offset
+                self._archive_contradictions.pop(rec.record_id, None)  # the flag travels inside the record
+            fh.flush()
+            os.fsync(fh.fileno())
+            self._archive_scanned = fh.tell()
+        # 2. Replace the live file with a new generation that starts after the archived records.
+        generation, base = self._generation + 1, self._base + count
+        fd, tmp = tempfile.mkstemp(prefix=".records.", dir=str(self.path))
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(json.dumps({"type": "header", "generation": generation, "base": base}).encode("utf-8") + b"\n")
+                for rec in kept:
+                    fh.write(json.dumps({"type": "record", "data": rec.to_dict()}, ensure_ascii=False, default=str).encode("utf-8") + b"\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+                size, ino = fh.tell(), os.fstat(fh.fileno()).st_ino
+            os.replace(tmp, self._file)
+        except BaseException:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp)
+            raise
+        self.records = kept
+        self._index = {rec.record_id: i for i, rec in enumerate(kept)}
+        self._generation, self._base, self._offset, self._ino = generation, base, size, ino
+        return count
+
+    def _scan_archive(self) -> None:
+        """Index archive lines written since the last scan (by this or another process)."""
+        if self.path is None:
+            return
+        try:
+            size = self._archive_file.stat().st_size
+        except FileNotFoundError:
+            return
+        if size < self._archive_scanned:  # replaced or truncated: start over
+            self._archive_index, self._archive_contradictions, self._archive_scanned = {}, {}, 0
+        if size == self._archive_scanned:
+            return
+        with self._archive_file.open("rb") as fh:
+            fh.seek(self._archive_scanned)
+            while True:
+                offset = fh.tell()
+                line = fh.readline()
+                if not line.endswith(b"\n"):  # end of file, or a line another process is still writing
+                    break
+                self._archive_scanned = fh.tell()
+                try:
+                    row = json.loads(line)
+                    if row["type"] == "record":
+                        record_id = str(row["data"]["record_id"])
+                        self._archive_index[record_id] = offset
+                        self._archive_contradictions.pop(record_id, None)
+                    elif row["type"] == "contradiction":
+                        self._archive_contradictions[str(row["record_id"])] = row.get("reason")
+                except (ValueError, KeyError, TypeError):
+                    log.warning("%s: skipping unreadable line at byte %d", self._archive_file, offset)
+
+    def _archived_record(self, row: dict[str, Any]) -> ExecutionRecord:
+        rec = ExecutionRecord.from_dict(row["data"])
+        if rec.record_id in self._archive_contradictions:
+            rec.contradicted = True
+            rec.contradiction = self._archive_contradictions[rec.record_id]
+        return rec
+
+    def _read_archived(self, record_id: str) -> ExecutionRecord | None:
+        """An archived record by id (a fresh copy; change it through :meth:`mark_contradicted`)."""
+        if self.path is None:
+            return None
+        self._scan_archive()  # also picks up contradictions other processes appended
+        offset = self._archive_index.get(record_id)
+        if offset is None:
+            return None
+        with self._archive_file.open("rb") as fh:
+            fh.seek(offset)
+            return self._archived_record(json.loads(fh.readline()))
+
+    def iter_archived(self, **where: Any) -> Iterator[ExecutionRecord]:
+        """Archived records, oldest first, without the ones that are (still or again) live.
+
+        Keyword filters (``task_id="..."``, ``success=True``) are checked on the stored fields
+        before a record object is built, which keeps a scan of a large archive cheap.
+        """
+        if self.path is None:
+            return
+        self._scan_archive()
+        if not self._archive_index:
+            return
+        latest = {offset: record_id for record_id, offset in self._archive_index.items()}
+        with self._archive_file.open("rb") as fh:
+            for offset in sorted(latest):
+                if latest[offset] in self._index:
+                    continue
+                fh.seek(offset)
+                row = json.loads(fh.readline())
+                data = row["data"]
+                if all(data.get(k) == v for k, v in where.items()):
+                    yield self._archived_record(row)
+
+    def iter_all(self) -> Iterator[ExecutionRecord]:
+        """Every record ever written: archived ones first, then the live ones."""
+        self._maybe_refresh()
+        yield from self.iter_archived()
+        yield from list(self.records)
 
     def query(self, *, task_id: str | None = None, step_id: str | None = None, skill: str | None = None,
-              success: bool | None = None, robot_id: str | None = None, limit: int | None = None) -> list[ExecutionRecord]:
+              success: bool | None = None, robot_id: str | None = None, limit: int | None = None,
+              include_archived: bool = False) -> list[ExecutionRecord]:
+        """Matching live records, oldest first; ``include_archived`` also reads the archive (a full scan)."""
         self._maybe_refresh()
-        out = []
-        for r in self.records:
-            if task_id is not None and r.task_id != task_id:
-                continue
-            if step_id is not None and r.step_id != step_id:
-                continue
-            if skill is not None and r.skill != skill:
-                continue
-            if success is not None and r.success != success:
-                continue
-            if robot_id is not None and r.robot_id != robot_id:
-                continue
-            out.append(r)
+        where = {k: v for k, v in (("task_id", task_id), ("step_id", step_id), ("skill", skill), ("success", success),
+                                   ("robot_id", robot_id)) if v is not None}
+        out = list(self.iter_archived(**where)) if include_archived else []
+        out += [r for r in self.records if all(getattr(r, k) == v for k, v in where.items())]
         return out[-limit:] if limit else out
 
 
@@ -477,15 +682,16 @@ class LongTermMemory:
 class MemoryStore:
     """Temporary + long-term memory under one state directory (or in RAM)."""
 
-    def __init__(self, path: str | Path | None = None) -> None:
+    def __init__(self, path: str | Path | None = None, *, keep_reflected: int = DEFAULT_KEEP_REFLECTED) -> None:
         self.path = Path(path) if path is not None else None
-        self.temporary = TemporaryMemory(self.path)
+        self.temporary = TemporaryMemory(self.path, keep_reflected=keep_reflected)
         self.long_term = LongTermMemory(self.path)
 
     def stats(self) -> dict[str, Any]:
         lt = self.long_term.admitted()
         return {
             "records": len(self.temporary),
+            "archived_records": self.temporary.archived_count,
             "pending_reflection": len(self.temporary.pending()),
             "long_term_version": self.long_term.version,
             "long_term_entries": len(lt),

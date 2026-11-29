@@ -133,6 +133,8 @@ Have the agent read the MCP prompt `geniemaster_operator` (the full operating pr
 
 With a real fleet, `tasks.json` holds the unfinished tasks and the 20 most recently finished ones; older finished tasks move to `tasks.archive.jsonl`, so saving does not slow down as history accumulates. Archived tasks stay reachable: `eep_task_get` returns any task by id (and it can be reopened afterwards), and `eep_task_list` with `include_archived=true` lists them.
 
+Execution records work the same way: `records.jsonl` keeps the records not yet reflected and the 2,000 most recent reflected ones; older ones move to `records.archive.jsonl` after reflection, so start-up time and memory do not grow with the age of a deployment. Archived records are still found by id, still count as evidence for long-term memory, and are read by `ogm dataset`. `ogm memory compact --state-dir .ogm` compacts right away.
+
 ## Built-in Claude agent
 
 Without an external agent, the built-in agent drives the harness with Claude directly (needs the Anthropic SDK and API credentials):

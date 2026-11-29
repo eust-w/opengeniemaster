@@ -133,6 +133,8 @@ claude mcp add opengeniemaster -- ogm mcp --scenario restocking --state-dir .ogm
 
 接入真实机队时，`tasks.json` 只保留未完成的任务和最近结束的 20 个任务，更早结束的任务会移到 `tasks.archive.jsonl`，保存速度不随历史任务增多而变慢。归档的任务仍然查得到：`eep_task_get` 可按 ID 取回任意任务（取回后还能重新打开），`eep_task_list` 加 `include_archived=true` 可列出归档任务。
 
+执行记录也一样：`records.jsonl` 只保留尚未反思的记录和最近 2000 条已反思的记录，更早的在反思后移到 `records.archive.jsonl`，启动时间和内存占用不随运行时长增长。归档的记录仍可按 ID 查到，作为长期记忆证据依然有效，`ogm dataset` 导出时也会读取。`ogm memory compact --state-dir .ogm` 可以立即压缩一次。
+
 ## 内置 Claude Agent
 
 不使用外部 Agent 时，可以让内置 Agent 直接用 Claude 驱动 Harness（需要 Anthropic Python SDK 和 API 凭据）：
