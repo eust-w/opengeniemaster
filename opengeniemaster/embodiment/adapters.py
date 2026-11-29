@@ -41,9 +41,15 @@ log = logging.getLogger(__name__)
 
 
 class AdapterError(RuntimeError):
-    def __init__(self, message: str, status: int | None = None) -> None:
+    def __init__(self, message: str, status: int | None = None, payload: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.status = status  # HTTP status when the service answered with an error
+        self.payload = payload or {}  # the service's JSON error body, when it sent one
+
+    @property
+    def error_code(self) -> str | None:
+        err = self.payload.get("error")
+        return err.get("code") if isinstance(err, dict) else None
 
 
 class ExecutionAdapter:
@@ -147,7 +153,12 @@ def urllib_transport(method: str, url: str, body: dict[str, Any] | None, timeout
             payload = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")
-        raise AdapterError(f"{method} {url} -> HTTP {exc.code}: {detail[:300]}", status=exc.code) from exc
+        try:
+            payload = json.loads(detail)
+        except ValueError:
+            payload = None
+        raise AdapterError(f"{method} {url} -> HTTP {exc.code}: {detail[:300]}", status=exc.code,
+                           payload=payload if isinstance(payload, dict) else None) from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise AdapterError(f"{method} {url} failed: {exc}") from exc
     if not payload:
@@ -174,11 +185,13 @@ class HttpAdapter(ExecutionAdapter):
     name = "http"
 
     def __init__(self, base_url: str, *, timeout: float = 60.0, transport: Transport | None = None, token: str | None = None,
-                 retries: int = 2, backoff_s: float = 0.25, state_ttl_s: float = 0.5,
+                 retries: int = 2, backoff_s: float = 0.25, state_ttl_s: float = 0.5, execute_retries: int = 3,
                  sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.retries = max(0, int(retries))
+        self.execute_retries = max(0, int(execute_retries))
+        self._idempotent_execute: bool | None = None  # learned from /health
         self.backoff_s = max(0.0, float(backoff_s))
         self.state_ttl_s = max(0.0, float(state_ttl_s))
         headers = {"Authorization": f"Bearer {token}"} if token else None
@@ -207,26 +220,62 @@ class HttpAdapter(ExecutionAdapter):
     def _invalidate(self) -> None:
         self._state_cache = None
 
+    def supports_idempotent_execute(self) -> bool:
+        """Whether the service deduplicates execute by request id (it says so in /health)."""
+        if self._idempotent_execute is None:
+            try:
+                out = self._call("GET", "/eep/v0/health", idempotent=True)
+            except AdapterError:
+                return False  # unknown: ask again next time, never assume
+            self._idempotent_execute = "idempotent_execute" in (out.get("features") or [])
+        return self._idempotent_execute
+
     def execute(self, robot: "RobotInstance", req: ExecutionRequest, mode: ExecutionMode) -> Feedback:
         self._invalidate()
-        try:
-            out = self._call("POST", "/eep/v0/execute", {"request": req.to_dict(), "mode": mode.value})
-            fb = Feedback.from_dict(out["feedback"])
-        except AdapterError as exc:
-            status = _status_of(exc)
-            if status is not None and 400 <= status < 500:
-                # The service is up but refused this request (bad token, malformed request, wrong robot).
-                fb = error_feedback(req, mode, "precondition_failed", str(exc), self._last_t)
-                fb.action_result.outcome = Outcome.REJECTED
-                assert fb.failure_reason is not None
-                fb.failure_reason.recoverable = False
-                fb.failure_reason.evidence = {"http_status": status}
-                return fb
-            return error_feedback(req, mode, "service_unavailable", str(exc), self._last_t)
-        except (KeyError, ValueError, TypeError) as exc:
-            return error_feedback(req, mode, "service_unavailable", f"malformed response: {exc}", self._last_t)
+        body = {"request": req.to_dict(), "mode": mode.value}
+        attempt = 0
+        while True:
+            try:
+                out = self._call("POST", "/eep/v0/execute", body)
+                fb = Feedback.from_dict(out["feedback"])
+                break
+            except AdapterError as exc:
+                status = _status_of(exc)
+                # A lost connection or an action still running under this id can be asked again safely, but only
+                # when the service deduplicates by request id: otherwise the action could run twice.
+                retryable = status is None or (status == 409 and exc.error_code == "in_progress")
+                if retryable and req.request_id and attempt < self.execute_retries and self.supports_idempotent_execute():
+                    delay = self.backoff_s * (2 ** attempt)
+                    attempt += 1
+                    log.warning("execute %s on %s: %s; asking again with the same request id (%d/%d)",
+                                req.request_id, robot.robot_id, exc, attempt, self.execute_retries)
+                    if delay:
+                        self._sleep(delay)
+                    continue
+                return self._execute_error(req, mode, exc, status)
+            except (KeyError, ValueError, TypeError) as exc:
+                return error_feedback(req, mode, "service_unavailable", f"malformed response: {exc}", self._last_t)
         self._last_t = max(self._last_t, fb.observation.t)
         return fb
+
+    def _execute_error(self, req: ExecutionRequest, mode: ExecutionMode, exc: AdapterError, status: int | None) -> Feedback:
+        if status == 409:
+            # Another request (or this one, still running) holds the robot: wait, then try again.
+            fb = error_feedback(req, mode, "robot_busy", str(exc), self._last_t)
+            fb.action_result.outcome = Outcome.REJECTED
+            assert fb.failure_reason is not None
+            detail = {k: v for k, v in _error_body(exc).items() if k != "message"}
+            fb.failure_reason.evidence = {"http_status": status, **detail}
+            return fb
+        if status is not None and 400 <= status < 500:
+            # The service is up but refused this request (bad token, malformed request, wrong robot).
+            fb = error_feedback(req, mode, "precondition_failed", str(exc), self._last_t)
+            fb.action_result.outcome = Outcome.REJECTED
+            assert fb.failure_reason is not None
+            fb.failure_reason.recoverable = False
+            fb.failure_reason.evidence = {"http_status": status}
+            return fb
+        return error_feedback(req, mode, "service_unavailable", str(exc), self._last_t)
 
     def observe(self, robot: "RobotInstance", camera: str = "head", location: str | None = None) -> Observation:
         try:
@@ -271,7 +320,9 @@ class HttpAdapter(ExecutionAdapter):
             out = self._call("GET", "/eep/v0/health", idempotent=True)
         except AdapterError as exc:
             return {"ok": False, "robot_id": robot.robot_id, "error": str(exc), "http_status": _status_of(exc)}
-        return {"ok": bool(out.get("ok")), "robot_id": out.get("robot_id"), "protocol": out.get("protocol")}
+        self._idempotent_execute = "idempotent_execute" in (out.get("features") or [])
+        return {"ok": bool(out.get("ok")), "robot_id": out.get("robot_id"), "protocol": out.get("protocol"),
+                "features": list(out.get("features") or [])}
 
     def stop(self, robot: "RobotInstance") -> bool:
         self._invalidate()
@@ -290,6 +341,11 @@ class HttpAdapter(ExecutionAdapter):
             log.error("resume of %s was not confirmed by %s: %s", robot.robot_id, self.base_url, exc)
             return False
         return True
+
+
+def _error_body(exc: AdapterError) -> dict[str, Any]:
+    err = exc.payload.get("error")
+    return dict(err) if isinstance(err, dict) else {}
 
 
 def _status_of(exc: AdapterError) -> int | None:

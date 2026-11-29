@@ -214,8 +214,12 @@ class MCPServer:
             else:
                 response = self.handle(message)
             if response is not None:
-                out.write(json.dumps(response, ensure_ascii=False, default=str) + "\n")
-                out.flush()
+                try:
+                    out.write(json.dumps(response, ensure_ascii=False, default=str) + "\n")
+                    out.flush()
+                except BrokenPipeError:  # the client went away: nobody is left to answer
+                    log.info("client closed the connection")
+                    return
 
 
 def _error(msg_id: Any, code: int, message: str, data: Any = None) -> dict[str, Any]:

@@ -169,16 +169,26 @@ recoveries          {name: description}
 
 | 方法与路径 | 请求体 | 响应 |
 | --- | --- | --- |
-| `GET /eep/v0/health` | — | `{"ok": true, "protocol": "open-eep/0.1", "robot_id": "..."}` |
+| `GET /eep/v0/health` | — | `{"ok": true, "protocol": "open-eep/0.1", "robot_id": "...", "features": ["idempotent_execute"]}` |
 | `GET /eep/v0/state` | — | `{"state": {"location": "...", "holding": false, "clock_s": 12.3}}` |
 | `POST /eep/v0/execute` | `{"request": ExecutionRequest, "mode": "language"}` | `{"feedback": Feedback}`，为未经判据评估的原始反馈 |
 | `POST /eep/v0/observe` | `{"camera": "head", "location": null}` | `{"observation": Observation}` |
 | `POST /eep/v0/check` | `{"criterion": "on_slot", "args": {...}, "close_range": false}` | `{"result": CriterionResult}` |
 | `POST /eep/v0/stop`、`POST /eep/v0/resume` | `{}` | `{"ok": true}` |
 
-错误响应统一为 `{"error": {"code", "message"}}`，状态码为 400、401、404 或 500。请求体必须是 JSON 对象；`request.robot_id` 必须与服务控制的机器人一致；`Authorization` 头不区分大小写。
+错误响应统一为 `{"error": {"code", "message"}}`，状态码为 400、401、404、409、413 或 500。请求体必须是 JSON 对象；`request.robot_id` 必须与服务控制的机器人一致；`Authorization` 头不区分大小写。
 
-Harness 侧的映射：4xx 视为不可重试的请求错误（`precondition_failed`，结果为 `rejected`，不中断任务）；连接失败、超时和 5xx 映射为 `service_unavailable`，此时编码 Agent 可以等待服务恢复，也可以交接给其他机器人。
+**一次只执行一个动作。** 机器人正在执行时，新的 `execute` 返回 409，`code` 为 `robot_busy`，`running` 为正在执行的请求 ID。`observe`、`state`、`check`，尤其是 `stop`，都不会被正在执行的动作挡住。
+
+**按 `request_id` 去重（`features` 含 `idempotent_execute` 时）。** 服务记住最近若干个请求的响应（参考实现为 256 个）：
+- 已经结束的请求再次到达时，直接返回当时的响应并加上 `"replayed": true`，不会再动一次机器人。失败的响应也会被记住，因为动作可能在失败前已经让机器人动过。
+- 仍在执行的请求再次到达时，服务等它结束再返回结果；等太久（参考实现为 30 秒）则返回 409，`code` 为 `in_progress`。
+
+Harness 侧的映射：
+- 409 `robot_busy` 映射为 `robot_busy`（结果为 `rejected`，可恢复：等待后重试，或交接给其他机器人）。
+- 其他 4xx 视为不可重试的请求错误（`precondition_failed`，结果为 `rejected`，不中断任务）。
+- 连接失败、超时和 5xx 映射为 `service_unavailable`，此时编码 Agent 可以等待服务恢复，也可以交接给其他机器人。
+- 只有服务在 `/health` 里声明了 `idempotent_execute`，Harness 才会在连接失败或收到 `in_progress` 时，用**同一个** `request_id` 自动重新询问 `execute`（默认最多 3 次）；否则 `execute` 从不重试，以免同一动作执行两次。
 
 参考实现见 `opengeniemaster/embodiment/service.py`（`RobotBackend`、`RobotService`、`serve`）。可运行的人在回路后端见 `examples/human_backend.py`。
 

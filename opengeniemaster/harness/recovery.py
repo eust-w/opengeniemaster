@@ -96,6 +96,7 @@ PLAYBOOK: dict[str, list[str]] = {
     "misplaced": ["recheck", "reposition", "retry"],
     "workspace_intrusion": ["pause_on_intrusion", "retry"],
     "service_unavailable": ["wait_for_service", "handoff"],
+    "robot_busy": ["wait_for_service", "handoff"],
     "unreachable": ["handoff"],
     "incomplete": ["retry"],
     "navigation_blocked": ["retry", "handoff"],

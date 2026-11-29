@@ -19,6 +19,7 @@ FAILURE_CODES = {
     "unreachable": "The target is outside the robot's reach or capabilities.",
     "workspace_intrusion": "A person or hand entered the workspace during execution.",
     "service_unavailable": "The robot's execution service is not responding.",
+    "robot_busy": "The robot is still executing another request.",
     "navigation_blocked": "The robot could not reach the location.",
     "criteria_failed": "The policy reported success but completion criteria did not pass.",
     "admission_rejected": "Shared admission refused the request.",
