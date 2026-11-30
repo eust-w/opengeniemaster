@@ -128,8 +128,11 @@ def cmd_agent(args: argparse.Namespace) -> int:
             print(f"-> {data['name']} {json.dumps(data['input'], ensure_ascii=False)[:160]}", file=sys.stderr)
         elif kind == "refusal":
             print(f"!! refusal ({data.get('category')})", file=sys.stderr)
+        elif kind == "max_tokens":
+            print(f"!! turn {data['turn']} hit --max-tokens {data['max_tokens']}; stopping", file=sys.stderr)
 
-    agent = ClaudeAgent(harness, model=args.model, effort=args.effort, max_turns=args.max_turns, on_event=on_event)
+    agent = ClaudeAgent(harness, model=args.model, effort=args.effort, max_turns=args.max_turns, max_tokens=args.max_tokens,
+                        on_event=on_event)
     run = agent.run(goal)
     print(run.final_text)
     grade = scenario.grade()
@@ -324,6 +327,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--model", default="claude-opus-5-5")
     sp.add_argument("--effort", default="high", choices=["low", "medium", "high", "xhigh", "max"])
     sp.add_argument("--max-turns", type=_positive_int, default=60)
+    sp.add_argument("--max-tokens", type=_positive_int, default=64000, help="output token cap per turn (thinking included)")
     sp.set_defaults(func=cmd_agent)
 
     sp = sub.add_parser("bench", help="run simulation experiments")

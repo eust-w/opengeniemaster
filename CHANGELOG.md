@@ -26,6 +26,9 @@ This file records every notable change to OpenGenieMaster. The format follows [K
 
 ### Fixed
 
+- Built-in Claude agent (`ogm agent`): turns are now streamed with a 64,000-token output cap (was 16,000, non-streaming). At high effort, thinking counts toward the cap, so a hard turn could be cut off and end the run; a long turn could also run into an HTTP timeout. New `--max-tokens` option.
+- Built-in Claude agent: a turn cut off by the token cap while calling tools no longer ends silently; the truncated tool call is never run, and the run reports `max_tokens`.
+- Missing Claude API credentials and failed API requests ended `ogm agent` and `ogm reflect --llm` in a traceback; they now print one line, such as `error: no Claude API credentials found: set ANTHROPIC_API_KEY or run \`ant auth login\``.
 - The robot service ran `execute` requests concurrently, so two requests arriving together (two harness processes, or a recovery retry after a timeout while the robot was still moving) made one robot perform two actions at once. It now runs one action at a time and answers 409 `robot_busy` to the others (new failure code, recovered by waiting or handing off); `stop`, `observe`, `state` and `check` are never held up by a running action.
 - Executions are deduplicated by `request_id` on the robot side: a request that already finished returns its stored response (`"replayed": true`) instead of moving the robot again, failures included, and one still running is waited for. The service advertises this as `features: ["idempotent_execute"]` in `/health`, and only then does `HttpAdapter` ask again for an `execute` whose connection was lost (`execute_retries`, default 3), with the same request id. Against older services `execute` is still never retried.
 - The MCP server exited with a traceback when the client closed the pipe first.

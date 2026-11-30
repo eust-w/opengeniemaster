@@ -1,3 +1,4 @@
+import contextlib
 import io
 import json
 import os
@@ -145,6 +146,11 @@ class FakeMessages:
         self.calls.append(kwargs)
         return self.script.pop(0)(kwargs)
 
+    def stream(self, **kwargs):
+        message = self.create(**kwargs)
+        stream = SimpleNamespace(get_final_message=lambda: message)
+        return contextlib.nullcontext(stream)
+
 
 class FakeClient:
     def __init__(self, script):
@@ -177,6 +183,7 @@ class ClaudeAgentTest(unittest.TestCase):
         self.assertEqual(first["fallbacks"], "default")
         self.assertEqual(first["betas"], [FALLBACK_BETA])
         self.assertEqual(first["output_config"], {"effort": "high"})
+        self.assertEqual(first["max_tokens"], 64000)
         self.assertNotIn("thinking", first)
         self.assertEqual({t["name"] for t in first["tools"]}, set(ToolRegistry(h).tools))
         # the assistant turn is appended unchanged (thinking blocks included)
@@ -197,6 +204,63 @@ class ClaudeAgentTest(unittest.TestCase):
         client = FakeClient([lambda kw: SimpleNamespace(stop_reason="end_turn", content=[block("text", text="ok")])])
         ClaudeAgent(h, client=client, server_fallbacks=False).run("x")
         self.assertNotIn("fallbacks", client.beta.messages.calls[0])
+
+
+    def test_truncated_tool_call_is_never_run(self):
+        h, _ = sim("restocking", 0)
+        client = FakeClient([lambda kw: SimpleNamespace(stop_reason="max_tokens", content=[
+            block("text", text="Stopping robot"),
+            block("tool_use", id="tu1", name="eep_robot_stop", input={"robot_id": "wh-0"}),  # cut off mid-input
+        ])])
+        events = []
+        with self.assertLogs("opengeniemaster.agents.llm_agent", level="WARNING"):
+            run = ClaudeAgent(h, client=client, on_event=lambda k, d: events.append(k)).run("x")
+        self.assertEqual((run.stop_reason, run.tool_calls, run.final_text), ("max_tokens", 0, "Stopping robot"))
+        self.assertEqual(events, ["max_tokens"])
+        self.assertTrue(all(r.status != "stopped" for r in h.fleet))
+
+    def test_api_errors_become_readable(self):
+        from opengeniemaster.agents.llm_agent import ClaudeTextModel
+
+        h, _ = sim("restocking", 0)
+
+        def no_credentials(kw):
+            raise TypeError("Could not resolve authentication method. Expected one of api_key, auth_token, or credentials")
+
+        with self.assertRaisesRegex(RuntimeError, "ANTHROPIC_API_KEY"):
+            ClaudeAgent(h, client=FakeClient([no_credentials])).run("x")
+
+        APIStatusError = type("APIStatusError", (Exception,), {"__module__": "anthropic._exceptions", "status_code": 529})
+
+        def overloaded(kw):
+            raise APIStatusError("overloaded")
+
+        with self.assertRaisesRegex(RuntimeError, r"HTTP 529"):
+            ClaudeTextModel(client=FakeClient([overloaded])).complete("s", "p")
+
+        def bug(kw):
+            raise KeyError("unrelated")
+
+        with self.assertRaises(KeyError):  # our own bugs are not dressed up as API errors
+            ClaudeAgent(h, client=FakeClient([bug])).run("x")
+
+    def test_cli_reports_missing_credentials_in_one_line(self):
+        from unittest import mock
+
+        from opengeniemaster.cli import main
+
+        def no_credentials(kw):
+            raise TypeError("Could not resolve authentication method.")
+
+        err = io.StringIO()
+        with mock.patch("opengeniemaster.agents.llm_agent.make_client", return_value=FakeClient([no_credentials])), \
+                contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()), mock.patch.dict("os.environ"):
+            import os
+
+            os.environ.pop("OGM_DEBUG", None)
+            self.assertEqual(main(["agent", "--scenario", "restocking"]), 1)
+        self.assertIn("no Claude API credentials found", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
 
 
 if __name__ == "__main__":

@@ -31,6 +31,16 @@ DEFAULT_MODEL = "claude-opus-5-5"
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
 
+def _api_error(exc: Exception) -> RuntimeError | None:
+    """A readable error for a failed Claude API request, or None if ``exc`` is not one."""
+    if type(exc).__module__.split(".")[0] == "anthropic":
+        status = getattr(exc, "status_code", None)
+        return RuntimeError(f"Claude API request failed{f' (HTTP {status})' if status else ''}: {exc}")
+    if isinstance(exc, TypeError) and "resolve authentication" in str(exc):
+        return RuntimeError("no Claude API credentials found: set ANTHROPIC_API_KEY or run `ant auth login`")
+    return None
+
+
 def make_client() -> Any:
     try:
         import anthropic
@@ -59,7 +69,7 @@ class ClaudeAgent:
     """
 
     def __init__(self, harness: "Harness", *, client: Any = None, model: str = DEFAULT_MODEL, effort: str = "high",
-                 max_turns: int = 60, max_tokens: int = 16000, server_fallbacks: bool = True,
+                 max_turns: int = 60, max_tokens: int = 64000, server_fallbacks: bool = True,
                  on_event: Callable[[str, dict[str, Any]], None] | None = None) -> None:
         self.harness = harness
         self.registry = ToolRegistry(harness)
@@ -90,7 +100,16 @@ class ClaudeAgent:
             # On a safety-classifier decline the API re-runs the request on Anthropic's recommended fallback model.
             params["betas"] = [FALLBACK_BETA]
             params["fallbacks"] = "default"
-        return self._client().beta.messages.create(**params)
+        # Streamed so that a long turn (thinking at high effort counts toward max_tokens) cannot hit an HTTP timeout.
+        # Tool inputs here are small JSON objects that nobody watches arrive, so eager input streaming is left off.
+        try:
+            with self._client().beta.messages.stream(**params) as stream:
+                return stream.get_final_message()
+        except Exception as exc:
+            err = _api_error(exc)
+            if err is None:
+                raise
+            raise err from exc
 
     def run(self, goal: str, *, system: str = OPERATOR_PROMPT) -> AgentRun:
         messages: list[dict[str, Any]] = [{"role": "user", "content": goal}]
@@ -108,6 +127,12 @@ class ClaudeAgent:
             if stop == "pause_turn":
                 continue
             tool_uses = [b for b in response.content if b.type == "tool_use"]
+            if stop == "max_tokens" and tool_uses:
+                # The last tool call may be cut off mid-input: never run it, and say why the run ended.
+                log.warning("turn %d hit max_tokens=%d while calling tools; stopping (raise max_tokens)", turn, self.max_tokens)
+                self.on_event("max_tokens", {"turn": turn, "max_tokens": self.max_tokens})
+                text = "\n".join(b.text for b in response.content if b.type == "text")
+                return AgentRun(text, turn, tool_calls, stop, messages)
             if stop == "tool_use" and tool_uses:
                 results = []
                 for block in tool_uses:
@@ -163,7 +188,13 @@ class ClaudeTextModel:
         if self.server_fallbacks:
             params["betas"] = [FALLBACK_BETA]
             params["fallbacks"] = "default"
-        response = client.beta.messages.create(**params)
+        try:
+            response = client.beta.messages.create(**params)
+        except Exception as exc:
+            err = _api_error(exc)
+            if err is None:
+                raise
+            raise err from exc
         if response.stop_reason == "refusal":
             return ""
         return "\n".join(b.text for b in response.content if b.type == "text")

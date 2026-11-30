@@ -219,7 +219,11 @@ class InterfaceRegressionTest(unittest.TestCase):
             assert result["is_error"] and "kaboom" in result["content"]
             return SimpleNamespace(stop_reason="end_turn", content=[SimpleNamespace(type="text", text="done")])
 
-        client = SimpleNamespace(beta=SimpleNamespace(messages=SimpleNamespace(create=create)))
+        def stream(**kw):
+            message = create(**kw)
+            return contextlib.nullcontext(SimpleNamespace(get_final_message=lambda: message))
+
+        client = SimpleNamespace(beta=SimpleNamespace(messages=SimpleNamespace(stream=stream)))
         self.assertEqual(ClaudeAgent(h, client=client).run("x").final_text, "done")
 
     def test_http_client_errors_are_not_outages(self):
