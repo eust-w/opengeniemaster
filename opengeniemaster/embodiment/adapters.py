@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -103,38 +104,47 @@ def error_feedback(req: ExecutionRequest, mode: ExecutionMode, code: str, messag
 
 
 class SimAdapter(ExecutionAdapter):
+    """In-process simulator. One world is shared by every robot, so its calls are serialized."""
+
     name = "sim"
 
     def __init__(self, world: "SimWorld") -> None:
         self.world = world
+        self._lock = threading.RLock()
 
     def execute(self, robot: "RobotInstance", req: ExecutionRequest, mode: ExecutionMode) -> Feedback:
-        return self.world.execute(robot.robot_id, req, mode)
+        with self._lock:
+            return self.world.execute(robot.robot_id, req, mode)
 
     def observe(self, robot: "RobotInstance", camera: str = "head", location: str | None = None) -> Observation:
-        return self.world.observe(robot.robot_id, camera=camera, location=location)
+        with self._lock:
+            return self.world.observe(robot.robot_id, camera=camera, location=location)
 
     def check(self, robot: "RobotInstance", criterion: str, args: dict[str, Any], close_range: bool = False) -> CriterionResult:
-        result, _ = self.world.check(robot.robot_id, criterion, args, close_range=close_range)
+        with self._lock:
+            result, _ = self.world.check(robot.robot_id, criterion, args, close_range=close_range)
         return result
 
     def state(self, robot: "RobotInstance") -> dict[str, Any]:
-        r = self.world.robot(robot.robot_id)
-        return {
-            "location": r.location,
-            "holding": r.holding is not None,
-            "clock_s": round(r.clock, 2),
-            "stopped": r.stopped,
-        }
+        with self._lock:
+            r = self.world.robot(robot.robot_id)
+            return {
+                "location": r.location,
+                "holding": r.holding is not None,
+                "clock_s": round(r.clock, 2),
+                "stopped": r.stopped,
+            }
 
     def now(self, robot: "RobotInstance") -> float:
-        return self.world.robot(robot.robot_id).clock
+        with self._lock:
+            return self.world.robot(robot.robot_id).clock
 
     def wait(self, robot: "RobotInstance", seconds: float) -> None:
-        self.world.wait(robot.robot_id, seconds)
+        with self._lock:
+            self.world.wait(robot.robot_id, seconds)
 
     def stop(self, robot: "RobotInstance") -> bool:
-        self.world.robot(robot.robot_id).stopped = True
+        self.world.robot(robot.robot_id).stopped = True  # a plain flag: never waits for the world lock
         return True
 
     def resume(self, robot: "RobotInstance") -> bool:
@@ -200,6 +210,11 @@ class HttpAdapter(ExecutionAdapter):
         self._clock = clock
         self._last_t = 0.0
         self._state_cache: tuple[float, dict[str, Any]] | None = None
+        self._mu = threading.Lock()  # the adapter of one robot is called from several threads
+
+    def _seen_t(self, t: float) -> None:
+        with self._mu:
+            self._last_t = max(self._last_t, t)
 
     def _call(self, method: str, path: str, body: dict[str, Any] | None = None, *, idempotent: bool = False) -> dict[str, Any]:
         attempts = 1 + (self.retries if idempotent else 0)
@@ -255,7 +270,7 @@ class HttpAdapter(ExecutionAdapter):
                 return self._execute_error(req, mode, exc, status)
             except (KeyError, ValueError, TypeError) as exc:
                 return error_feedback(req, mode, "service_unavailable", f"malformed response: {exc}", self._last_t)
-        self._last_t = max(self._last_t, fb.observation.t)
+        self._seen_t(fb.observation.t)
         return fb
 
     def _execute_error(self, req: ExecutionRequest, mode: ExecutionMode, exc: AdapterError, status: int | None) -> Feedback:
@@ -284,7 +299,7 @@ class HttpAdapter(ExecutionAdapter):
         except (AdapterError, KeyError, ValueError, TypeError) as exc:
             return Observation(robot_id=robot.robot_id, t=self._last_t, camera=camera, flags=["service_unavailable"],
                                robot_state={"error": str(exc)})
-        self._last_t = max(self._last_t, obs.t)
+        self._seen_t(obs.t)
         return obs
 
     def check(self, robot: "RobotInstance", criterion: str, args: dict[str, Any], close_range: bool = False) -> CriterionResult:
@@ -312,7 +327,7 @@ class HttpAdapter(ExecutionAdapter):
             t = float(self.state(robot).get("clock_s", self._last_t))
         except (TypeError, ValueError):
             t = self._last_t
-        self._last_t = max(self._last_t, t)
+        self._seen_t(t)
         return self._last_t
 
     def health(self, robot: "RobotInstance") -> dict[str, Any]:

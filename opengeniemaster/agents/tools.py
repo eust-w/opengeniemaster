@@ -318,10 +318,33 @@ def build_tools(harness: "Harness") -> list[Tool]:
     return tools
 
 
+# Tools whose handlers wait for a robot. The harness locks around their bookkeeping itself, so they run
+# without the registry lock and several robots can act at once. Every other tool runs under the harness
+# lock, so its result is a consistent snapshot even while robots act.
+ROBOT_TOOLS = frozenset({"eep_execute", "eep_observe", "eep_wait", "eep_robot_stop"})
+# Stop and resume never queue behind a robot's running action.
+SAFETY_TOOLS = frozenset({"eep_robot_stop", "eep_robot_resume"})
+SAFETY_LANE = "safety"
+GLOBAL_LANE = "global"
+
+
 class ToolRegistry:
     def __init__(self, harness: "Harness") -> None:
         self.harness = harness
         self.tools = {t.name: t for t in build_tools(harness)}
+
+    def lane(self, name: str, arguments: dict[str, Any] | None) -> str:
+        """Ordering lane of a call: calls in one lane run one after another, in order; lanes run concurrently.
+
+        Each robot has its own lane, so actions for different robots overlap while actions for one robot
+        keep their order. Stop and resume have a lane of their own and are never held up by an action.
+        """
+        if name in SAFETY_TOOLS:
+            return SAFETY_LANE
+        robot_id = (arguments or {}).get("robot_id")
+        if isinstance(robot_id, str) and robot_id in self.harness.fleet:
+            return f"robot:{robot_id}"
+        return GLOBAL_LANE
 
     def list(self) -> list[Tool]:
         return list(self.tools.values())
@@ -337,7 +360,10 @@ class ToolRegistry:
         except SchemaError as exc:
             raise InvalidRequest(f"invalid arguments for {name}: {exc}", data={"errors": exc.errors}) from None
         try:
-            return tool.handler(self.harness, args)
+            if name in ROBOT_TOOLS:
+                return tool.handler(self.harness, args)
+            with self.harness._lock:
+                return tool.handler(self.harness, args)
         except EEPError:
             raise
         except (KeyError, ValueError, TypeError) as exc:

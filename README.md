@@ -129,6 +129,8 @@ claude mcp add opengeniemaster -- ogm mcp --scenario restocking --state-dir .ogm
 | 安全 | `eep_robot_stop`、`eep_robot_resume`（另有准入层的人员闯入联锁） |
 | 记忆与反思 | `memory_records`、`memory_propose`、`memory_search`、`memory_note`、`memory_reflect`、`eep_capability_gaps` |
 
+**多台机器人同时干活**：MCP 服务会同时处理工具调用。每台机器人有自己的执行队列，不同机器人的动作同时进行，同一台机器人的动作按顺序执行；急停和恢复不会排在正在执行的动作后面。调用带 `progressToken` 时，服务在排队和执行期间定期发送进度通知。在客户端取消一个正在执行的 `eep_execute`（例如在 Claude Code 里按 Esc），默认会急停那台机器人；`--on-cancel ignore` 则让动作做完。内置 Claude Agent 也会把同一轮里不同机器人的工具调用同时执行。
+
 `--state-dir .ogm` 会把长期记忆、任务状态和事件日志持久化，跨会话保留。
 
 接入真实机队时，`tasks.json` 只保留未完成的任务和最近结束的 20 个任务，更早结束的任务会移到 `tasks.archive.jsonl`，保存速度不随历史任务增多而变慢。归档的任务仍然查得到：`eep_task_get` 可按 ID 取回任意任务（取回后还能重新打开），`eep_task_list` 加 `include_archived=true` 可列出归档任务。

@@ -6,10 +6,21 @@ to discover capabilities, create and resume tasks, execute steps with
 multimodal guidance, read feedback, and reflect into memory. Robots are
 reached through execution adapters; the harness never assumes a particular
 robot or backend.
+
+Thread safety: one harness may be driven from several threads (an MCP
+server answering parallel tool calls, an agent running calls for different
+robots at once). Shared state is guarded by one re-entrant lock, which is
+never held while a robot moves: ``execute`` and ``wait`` claim the robot,
+release the lock for the action and take it again to record the result, so
+robots act concurrently. A second action for a robot that is still acting
+is refused as ``robot_busy``; ``observe`` and ``stop_robot`` are never held
+up by a running action.
 """
 
 from __future__ import annotations
 
+import functools
+import threading
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -49,6 +60,31 @@ from .events import EventLog
 from .guidance import ALL_MODALITIES, GuidanceBuilder, GuidancePlan
 
 
+def _synchronized(method):
+    """Run a harness method under the harness lock (re-entrant)."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
+@dataclass
+class _Execution:
+    """What ``execute`` decided under the lock, carried across the unlocked robot action."""
+
+    req: ExecutionRequest
+    robot: RobotInstance
+    task: ContinuityState | None
+    step: StepState | None
+    mode: ExecutionMode
+    dom: Domain | None
+    criteria: list[str]
+    t0: float
+
+
 @dataclass
 class HarnessConfig:
     evaluate_criteria: bool = True
@@ -83,6 +119,8 @@ class Harness:
         self.tasks = TaskStore(self.ids, self.state_dir if persist_tasks else None, keep_terminal=self.config.keep_terminal_tasks)
         self.builder = GuidanceBuilder(self.memory.long_term)
         self.counters: Counter[str] = Counter()
+        self._lock = threading.RLock()
+        self._inflight: dict[str, str] = {}  # robot_id -> request id of the action it is performing
         self._last_obs: dict[str, Observation] = {}
         self._tried: dict[tuple[str, str], list[str]] = {}
 
@@ -95,11 +133,24 @@ class Harness:
         return max((r.adapter.now(r) for r in self.fleet), default=0.0)
 
     def wait(self, robot_id: str, seconds: float) -> dict[str, Any]:
-        robot = self.fleet.get(robot_id)
-        robot.adapter.wait(robot, seconds)
-        self.counters["wait"] += 1
+        with self._lock:
+            robot = self.fleet.get(robot_id)
+            if robot_id in self._inflight:
+                raise Conflict(f"robot {robot_id} is executing {self._inflight[robot_id]}", data={"code": "robot_busy"})
+            self._inflight[robot_id] = "wait"
+            self.counters["wait"] += 1
+        try:
+            robot.adapter.wait(robot, seconds)
+        finally:
+            with self._lock:
+                self._inflight.pop(robot_id, None)
         self.events.emit("wait", self.now(robot_id), {"robot_id": robot_id, "seconds": seconds})
         return {"robot_id": robot_id, "t": round(self.now(robot_id), 2)}
+
+    def busy_robots(self) -> dict[str, str]:
+        """Robots performing an action right now, with the request each one is executing."""
+        with self._lock:
+            return dict(self._inflight)
 
     # -------------------------------------------------------- capability contract
 
@@ -111,6 +162,7 @@ class Harness:
         except KeyError:
             raise NotFound(f"unknown domain '{name}'", data={"domains": sorted(self.domains)}) from None
 
+    @_synchronized
     def capabilities(self, domain: str | None = None, robot_id: str | None = None) -> dict[str, Any]:
         self.counters["capabilities"] += 1
         domains = [self.domain(domain)] if domain else list(self.domains.values())
@@ -127,6 +179,7 @@ class Harness:
 
     # -------------------------------------------------------- continuity contract
 
+    @_synchronized
     def create_task(self, goal: str, *, domain: str | None = None, workflow: str | None = None, params: dict[str, Any] | None = None,
                     steps: list[dict[str, Any] | StepTemplate] | None = None, priority: int = 0) -> ContinuityState:
         dom = self.domain(domain)
@@ -154,9 +207,11 @@ class Harness:
         self.tasks.save()
         return task
 
+    @_synchronized
     def get_task(self, task_id: str) -> ContinuityState:
         return self.tasks.get(task_id)
 
+    @_synchronized
     def list_tasks(self, status: Iterable[str] | None = None, *, include_archived: bool = False,
                    archived_limit: int | None = None) -> list[ContinuityState]:
         """Live tasks (unfinished and recently finished); with ``include_archived`` also older finished ones.
@@ -169,9 +224,11 @@ class Harness:
             tasks += self.tasks.archived(statuses, archived_limit)
         return tasks
 
+    @_synchronized
     def ready_steps(self, task_id: str) -> list[StepState]:
         return self.tasks.ready_steps(self.tasks.get(task_id))
 
+    @_synchronized
     def task_context(self, task_id: str) -> dict[str, Any]:
         """Task Context: domain goal and limits, continuity and relevant memory."""
         task = self.tasks.get(task_id)
@@ -213,6 +270,7 @@ class Harness:
         except Conflict:
             return {k: v for k, v in step.args.items() if not (isinstance(v, str) and v.startswith("@"))}
 
+    @_synchronized
     def update_task(self, task_id: str, action: str, *, step_id: str | None = None, robot_id: str | None = None,
                     note: str | None = None, force: bool = False) -> ContinuityState:
         task = self.tasks.get(task_id)
@@ -311,6 +369,7 @@ class Harness:
             self.tasks.refresh(task)
         return moved
 
+    @_synchronized
     def dispatch(self, task_id: str | None = None) -> list[dict[str, Any]]:
         """Assign ready, unassigned steps to capable robots (earliest-available first)."""
         self.counters["dispatch"] += 1
@@ -359,6 +418,7 @@ class Harness:
         free = [r for r in capable if r.robot_id not in busy] or capable
         return min(free, key=lambda r: (not set(prefer) <= set(r.features), r.adapter.now(r), r.robot_id))
 
+    @_synchronized
     def pick_idle_robot(self, skill: str, *, location: str | None = None, requires: Iterable[str] = (), allow_busy: bool = False) -> str:
         capable = self.fleet.capable(skill, requires)
         if not capable:
@@ -374,17 +434,21 @@ class Harness:
     # -------------------------------------------------------- guidance + feedback
 
     def observe(self, robot_id: str, camera: str = "head", location: str | None = None) -> Observation:
-        robot = self.fleet.get(robot_id)
-        self.counters["observe"] += 1
-        obs = robot.adapter.observe(robot, camera=camera, location=location)
-        self._last_obs[robot_id] = obs
+        with self._lock:
+            robot = self.fleet.get(robot_id)
+            self.counters["observe"] += 1
+        obs = robot.adapter.observe(robot, camera=camera, location=location)  # never waits for a running action
+        with self._lock:
+            self._last_obs[robot_id] = obs
         if self.config.record_observations:
             self.events.emit("observe", obs.t, {"robot_id": robot_id, "camera": camera, "location": location, "observation": obs.to_dict()})
         return obs
 
+    @_synchronized
     def last_observation(self, robot_id: str) -> Observation | None:
         return self._last_obs.get(robot_id)
 
+    @_synchronized
     def plan_guidance(self, task_id: str, step_id: str, robot_id: str | None = None, *, observation: Observation | None = None,
                       extra_patch: dict[str, Any] | None = None, use_memory: bool = True,
                       modalities: tuple[str, ...] = ALL_MODALITIES) -> GuidancePlan:
@@ -398,6 +462,7 @@ class Harness:
         return self.builder.plan(domain=dom, step=step, robot=robot, args=args, observation=obs, extra_patch=extra_patch,
                                  use_memory=use_memory, modalities=modalities)
 
+    @_synchronized
     def suggest_guidance(self, task_id: str, step_id: str, robot_id: str | None = None, *, observe: bool = False,
                          extra_patch: dict[str, Any] | None = None) -> dict[str, Any]:
         self.counters["suggest_guidance"] += 1
@@ -416,6 +481,42 @@ class Harness:
         return out
 
     def execute(self, req: ExecutionRequest, *, evaluate_criteria: bool | None = None) -> Feedback:
+        with self._lock:
+            ex = self._begin_execute(req, evaluate_criteria)
+        if isinstance(ex, Feedback):
+            return ex
+        robot, req = ex.robot, ex.req
+        try:
+            fb = robot.adapter.execute(robot, req, ex.mode)  # the robot moves: the harness lock is not held
+            raw = fb.to_dict()  # what the robot reported, before the harness applies criteria
+            fb.request_id = req.request_id or ""
+            fb.task_id, fb.step_id = req.task_id, req.step_id
+            fb.policy_success = fb.success if fb.policy_success is None else fb.policy_success
+            fb.applied_memory = list(req.memory)
+            if fb.success and ex.criteria:
+                close = bool(req.guidance.options.get("verify_close_range"))
+                results = [self._check(robot, n, req.args, close) for n in ex.criteria]
+                fb.criteria = results
+                failed = [c for c in results if not c.passed]
+                if failed:
+                    fb.success = False
+                    fb.action_result.outcome = Outcome.FAILURE
+                    fb.failure_reason = FailureReason(
+                        code=failure_code(failed[0].name, fb.observation.robot_state),
+                        message=f"policy reported success but criterion '{failed[0].name}' did not pass",
+                        evidence={"criterion": failed[0].name, **failed[0].evidence},
+                    )
+                    fb.progress = min(fb.progress, 0.8)
+            with self._lock:
+                return self._finish_execute(ex, fb, raw)
+        finally:
+            with self._lock:
+                self._inflight.pop(robot.robot_id, None)
+                if robot.status == "busy":
+                    robot.status = "idle"
+
+    def _begin_execute(self, req: ExecutionRequest, evaluate_criteria: bool | None) -> _Execution | Feedback:
+        """Admission and bookkeeping before the action (caller holds the lock)."""
         self.counters["execute"] += 1
         robot = self.fleet.get(req.robot_id)
         req = clone(req)
@@ -428,6 +529,9 @@ class Harness:
         mode = req.mode or (spec.mode if spec else ExecutionMode.LANGUAGE)
         dom = self.domain(task.domain) if (task is not None and task.domain) else (self.domain(None) if len(self.domains) == 1 else None)
 
+        running = self._inflight.get(robot.robot_id)
+        if running is not None:
+            return self._busy(req, robot, mode, running)
         decision = self.admission.check_request(req, robot, task, self._last_obs.get(robot.robot_id))
         if not decision.admitted:
             return self._rejected(req, robot, mode, decision, dom)
@@ -439,35 +543,19 @@ class Harness:
                 return self._rejected(req, robot, mode, Decision(False, "reject", [str(exc)]), dom)
             req.args = {**resolved, **req.args}
             self.tasks.start(task, step.step_id, robot.robot_id, t=self.now(robot.robot_id))
-        robot.status = "busy"
-        t0 = self.now(robot.robot_id)
-        fb = robot.adapter.execute(robot, req, mode)
-        raw = fb.to_dict()  # what the robot reported, before the harness applies criteria
-        robot.status = "idle" if robot.status == "busy" else robot.status
-        fb.request_id = req.request_id
-        fb.task_id, fb.step_id = req.task_id, req.step_id
-        fb.policy_success = fb.success if fb.policy_success is None else fb.policy_success
-        fb.applied_memory = list(req.memory)
-        self._last_obs[robot.robot_id] = fb.observation
-
         evaluate = self.config.evaluate_criteria if evaluate_criteria is None else evaluate_criteria
-        names = list(step.criteria) if step is not None else list(DEFAULT_CRITERIA.get(req.skill, []))
-        names += [v for v in req.verify if v not in names]
-        if evaluate and fb.success and names:
-            close = bool(req.guidance.options.get("verify_close_range"))
-            results = [self._check(robot, n, req.args, close) for n in names]
-            fb.criteria = results
-            failed = [c for c in results if not c.passed]
-            if failed:
-                fb.success = False
-                fb.action_result.outcome = Outcome.FAILURE
-                fb.failure_reason = FailureReason(
-                    code=failure_code(failed[0].name, fb.observation.robot_state),
-                    message=f"policy reported success but criterion '{failed[0].name}' did not pass",
-                    evidence={"criterion": failed[0].name, **failed[0].evidence},
-                )
-                fb.progress = min(fb.progress, 0.8)
+        names: list[str] = []
+        if evaluate:
+            names = list(step.criteria) if step is not None else list(DEFAULT_CRITERIA.get(req.skill, []))
+            names += [v for v in req.verify if v not in names]
+        self._inflight[robot.robot_id] = req.request_id
+        robot.status = "busy"
+        return _Execution(req, robot, task, step, mode, dom, names, self.now(robot.robot_id))
 
+    def _finish_execute(self, ex: _Execution, fb: Feedback, raw: dict[str, Any]) -> Feedback:
+        """Continuity, memory and the event log after the action (caller holds the lock)."""
+        req, robot, task, step, mode, dom, t0 = ex.req, ex.robot, ex.task, ex.step, ex.mode, ex.dom, ex.t0
+        self._last_obs[robot.robot_id] = fb.observation
         record_tags = self._tags(dom, step, robot, req, fb)
         if task is not None and step is not None:
             self._update_continuity(task, step, robot, req, fb)
@@ -540,6 +628,23 @@ class Harness:
             self.tasks.save()
         return fb
 
+    def _busy(self, req: ExecutionRequest, robot: RobotInstance, mode: ExecutionMode, running: str) -> Feedback:
+        self.counters["rejected"] += 1
+        obs = self._last_obs.get(robot.robot_id) or Observation(robot_id=robot.robot_id, t=self.now(robot.robot_id))
+        message = f"robot {robot.robot_id} is still executing {running}"
+        self.events.emit("reject", self.now(robot.robot_id), {"robot_id": robot.robot_id, "skill": req.skill, "reasons": [message]})
+        return Feedback(
+            request_id=req.request_id or "",
+            robot_id=robot.robot_id,
+            success=False,
+            observation=obs,
+            action_result=ActionResult(skill=req.skill, mode=mode, outcome=Outcome.REJECTED),
+            failure_reason=FailureReason(code="robot_busy", message=message, recoverable=True, evidence={"running": running}),
+            task_id=req.task_id,
+            step_id=req.step_id,
+            suggestions=["wait_for_service: wait for the running action to finish, then try again"],
+        )
+
     def _rejected(self, req: ExecutionRequest, robot: RobotInstance, mode: ExecutionMode, decision: Decision, dom: Domain | None) -> Feedback:
         self.counters["rejected"] += 1
         obs = self._last_obs.get(robot.robot_id) or Observation(robot_id=robot.robot_id, t=self.now(robot.robot_id))
@@ -560,7 +665,8 @@ class Harness:
         return fb
 
     def _check(self, robot: RobotInstance, name: str, args: dict[str, Any], close: bool) -> CriterionResult:
-        self.counters["check"] += 1
+        with self._lock:
+            self.counters["check"] += 1
         res = robot.adapter.check(robot, name, criterion_args(name, args), close_range=close)
         self.events.emit("check", self.now(robot.robot_id), {"robot_id": robot.robot_id, "criterion": name, "args": criterion_args(name, args),
                                                              "close_range": close, "result": res.to_dict()})
@@ -631,11 +737,13 @@ class Harness:
                 if recs:
                     tmem.mark_contradicted(recs[-1].record_id, f"search result did not hold up at pick time ({code})")
 
+    @_synchronized
     def verify(self, robot_id: str, criteria: list[str], args: dict[str, Any], *, close_range: bool = True) -> list[CriterionResult]:
         robot = self.fleet.get(robot_id)
         self.counters["verify"] += 1
         return [self._check(robot, n, args, close_range) for n in criteria]
 
+    @_synchronized
     def recheck_step(self, task_id: str, step_id: str, *, robot_id: str | None = None, close_range: bool = True) -> dict[str, Any]:
         """Re-evaluate a step's criteria (by default at close range) and reconcile continuity.
 
@@ -669,6 +777,7 @@ class Harness:
         self.tasks.save()
         return {"step_id": step_id, "passed": passed, "changed": changed, "criteria": [r.to_dict() for r in results]}
 
+    @_synchronized
     def verify_task(self, task_id: str, *, close_range: bool = True) -> list[dict[str, Any]]:
         """Close-range re-verification of completed steps with persistent effects."""
         task = self.tasks.get(task_id)
@@ -683,8 +792,14 @@ class Harness:
     def stop_robot(self, robot_id: str, reason: str = "operator stop") -> dict[str, Any]:
         """Operator stop: the robot halts and its tasks pause until someone resumes them explicitly."""
         robot = self.fleet.get(robot_id)
+        # Sent before taking the lock, so a stop never waits for other work in the harness.
         # Fail safe: the harness blocks the robot locally even if its execution service did not confirm the stop.
         confirmed = robot.adapter.stop(robot) is not False
+        with self._lock:
+            return self._after_stop(robot, reason, confirmed)
+
+    def _after_stop(self, robot: RobotInstance, reason: str, confirmed: bool) -> dict[str, Any]:
+        robot_id = robot.robot_id
         robot.status = "stopped"
         paused = []
         for task in self.tasks.list([TaskStatus.ACTIVE, TaskStatus.INTERRUPTED, TaskStatus.PAUSED]):
@@ -702,6 +817,7 @@ class Harness:
                               "but the robot may still be moving - use its physical emergency stop")
         return out
 
+    @_synchronized
     def resume_robot(self, robot_id: str) -> dict[str, Any]:
         """Clear the stop. Paused tasks stay paused until resumed (eep_task_update action=resume)."""
         robot = self.fleet.get(robot_id)
@@ -718,6 +834,7 @@ class Harness:
 
     # -------------------------------------------------------------- domain tools
 
+    @_synchronized
     def call_tool(self, domain: str | None, tool: str, args: dict[str, Any]) -> dict[str, Any]:
         dom = self.domain(domain)
         if dom is None:
@@ -731,6 +848,7 @@ class Harness:
 
     # -------------------------------------------------------------- memory
 
+    @_synchronized
     def memory_search(self, *, query: str | None = None, domain: str | None = None, skill: str | None = None,
                       robot_model: str | None = None, tags: list[str] | None = None, sku: str | None = None) -> list[dict[str, Any]]:
         self.counters["memory"] += 1
@@ -744,6 +862,7 @@ class Harness:
                     break
         return [e.brief() for e in self.memory.long_term.relevant(ctx, limit=30)]
 
+    @_synchronized
     def memory_note(self, text: str, *, task_id: str | None = None, step_id: str | None = None, robot_id: str | None = None,
                     tags: list[str] | None = None, kind: str = "note", success: bool = True) -> dict[str, Any]:
         self.counters["memory"] += 1
@@ -768,6 +887,7 @@ class Harness:
         self.memory.temporary.add(rec)
         return {"record_id": rec.record_id}
 
+    @_synchronized
     def memory_propose(self, proposals: list[dict[str, Any]], *, source: str = "agent") -> list[dict[str, Any]]:
         self.counters["memory"] += 1
         out = []
@@ -778,6 +898,7 @@ class Harness:
             self.events.emit("memory", self.now(), {"proposal": proposal.to_dict(), "decision": decision.to_dict()})
         return out
 
+    @_synchronized
     def reflect(self, reflector: Reflector | None = None, *, dry_run: bool = False) -> ReflectionReport:
         self.counters["reflect"] += 1
         report = reflect(self.memory, self.admission, reflector or RuleReflector(min_support=self.admission.min_support),
@@ -785,6 +906,7 @@ class Harness:
         self.events.emit("reflect", self.now(), report.to_dict())
         return report
 
+    @_synchronized
     def pending_records(self, limit: int = 200) -> list[dict[str, Any]]:
         return [r.brief() for r in self.memory.temporary.pending()[-limit:]]
 

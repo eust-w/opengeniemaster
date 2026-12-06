@@ -13,6 +13,7 @@ runs for days does not grow without bound.
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,7 @@ class EventLog:
         self.max_rows = max_rows if max_rows and max_rows > 0 else None
         self.rows: list[dict[str, Any]] = []
         self.dropped_rows = 0  # rows trimmed from memory (still on disk when persistent)
+        self._lock = threading.Lock()  # emit is called from several threads when robots act concurrently
         self._seq = self._last_seq()  # continue an existing (possibly just rotated) log
 
     def _last_seq(self) -> int:
@@ -56,6 +58,10 @@ class EventLog:
         return 0
 
     def emit(self, kind: str, t: float, data: dict[str, Any]) -> None:
+        with self._lock:
+            self._emit(kind, t, data)
+
+    def _emit(self, kind: str, t: float, data: dict[str, Any]) -> None:
         self._seq += 1
         row = {"seq": self._seq, "t": round(t, 3), "type": kind, "data": data}
         if self.keep_in_memory:
@@ -95,7 +101,8 @@ class EventLog:
         self.path.replace(self.path.with_name(f"{self.path.name}.1"))
 
     def of_type(self, kind: str) -> list[dict[str, Any]]:
-        return [r for r in self.rows if r["type"] == kind]
+        with self._lock:
+            return [r for r in self.rows if r["type"] == kind]
 
     @staticmethod
     def load(path: str | Path, *, include_rotated: bool = False) -> list[dict[str, Any]]:

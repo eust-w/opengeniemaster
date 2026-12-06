@@ -129,6 +129,8 @@ Have the agent read the MCP prompt `geniemaster_operator` (the full operating pr
 | Safety | `eep_robot_stop`, `eep_robot_resume` (plus the person-in-workspace interlock in admission) |
 | Memory & reflection | `memory_records`, `memory_propose`, `memory_search`, `memory_note`, `memory_reflect`, `eep_capability_gaps` |
 
+**Several robots at once**: the MCP server handles tool calls concurrently. Each robot has its own queue, so actions for different robots run at the same time and actions for one robot run in order; stop and resume never wait behind a running action. A call with a `progressToken` gets progress notifications while it waits and runs. Cancelling a running `eep_execute` in the client (for example pressing Esc in Claude Code) stops that robot by default; `--on-cancel ignore` lets the action finish. The built-in Claude agent also runs one turn's tool calls for different robots at the same time.
+
 `--state-dir .ogm` keeps long-term memory, task state, and the event log across sessions.
 
 With a real fleet, `tasks.json` holds the unfinished tasks and the 20 most recently finished ones; older finished tasks move to `tasks.archive.jsonl`, so saving does not slow down as history accumulates. Archived tasks stay reachable: `eep_task_get` returns any task by id (and it can be reopened afterwards), and `eep_task_list` with `include_archived=true` lists them.

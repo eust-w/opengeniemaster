@@ -113,7 +113,7 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         harness = harness_from_fleet_file(args.fleet, state_dir=_state(args))
     else:
         harness, _ = _sim_harness(args)
-    MCPServer(harness).serve()
+    MCPServer(harness, on_cancel=args.on_cancel).serve()
     return 0
 
 
@@ -319,6 +319,8 @@ def build_parser() -> argparse.ArgumentParser:
     sim_opts(sp)
     sp.add_argument("--fleet", default=None, help="JSON fleet file for real robots (HTTP execution services)")
     sp.add_argument("--log-level", default="warning")
+    sp.add_argument("--on-cancel", default="stop", choices=["stop", "ignore"],
+                    help="when the client cancels a running eep_execute: stop the robot (default) or let the action finish")
     sp.set_defaults(func=cmd_mcp)
 
     sp = sub.add_parser("agent", help="run the built-in Claude agent on a simulated scenario (needs the anthropic SDK)")

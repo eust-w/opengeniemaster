@@ -14,7 +14,7 @@ long-term memory instructions that apply; follow them.
 3. Run steps: eep_dispatch assigns work items to robots. For each ready step call eep_suggest_guidance \
 (observe=true before picks), review the draft (catalog reference images for unseen or look-alike products, \
 target boxes from detections, placement points, detailed constraints, camera choice), then eep_execute with \
-task_id, step_id, guidance and the memory ids you applied.
+task_id, step_id, guidance and the memory ids you applied. Robots act at the same time: when several robots have ready steps, issue their eep_execute calls together in one turn instead of one robot after another. Calls for the same robot run in the order you give them; a robot that is still acting answers robot_busy.
 4. Read feedback carefully. Success is decided by completion criteria, not by the policy's own report. On \
 failure use failure_reason evidence and suggestions: change the guidance (wrist camera for occluded or small \
 targets, references for look-alikes), wait for a service, hand a work item to another robot, or put a wrong \

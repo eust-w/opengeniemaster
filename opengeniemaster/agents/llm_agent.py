@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -69,7 +70,7 @@ class ClaudeAgent:
     """
 
     def __init__(self, harness: "Harness", *, client: Any = None, model: str = DEFAULT_MODEL, effort: str = "high",
-                 max_turns: int = 60, max_tokens: int = 64000, server_fallbacks: bool = True,
+                 max_turns: int = 60, max_tokens: int = 64000, server_fallbacks: bool = True, parallel_tools: bool = True,
                  on_event: Callable[[str, dict[str, Any]], None] | None = None) -> None:
         self.harness = harness
         self.registry = ToolRegistry(harness)
@@ -79,6 +80,7 @@ class ClaudeAgent:
         self.max_turns = max_turns
         self.max_tokens = max_tokens
         self.server_fallbacks = server_fallbacks
+        self.parallel_tools = parallel_tools
         self.on_event = on_event or (lambda kind, data: None)
 
     def _client(self) -> Any:
@@ -134,17 +136,35 @@ class ClaudeAgent:
                 text = "\n".join(b.text for b in response.content if b.type == "text")
                 return AgentRun(text, turn, tool_calls, stop, messages)
             if stop == "tool_use" and tool_uses:
-                results = []
-                for block in tool_uses:
-                    tool_calls += 1
-                    results.append(self._run_tool(block))
-                messages.append({"role": "user", "content": results})
+                tool_calls += len(tool_uses)
+                # All results go back in one user message, in the order of the calls.
+                messages.append({"role": "user", "content": self._run_tools(tool_uses)})
                 continue
             text = "\n".join(b.text for b in response.content if b.type == "text")
             if stop == "max_tokens":
                 log.warning("response hit max_tokens; returning partial text")
             return AgentRun(text, turn, tool_calls, stop, messages)
         return AgentRun("", self.max_turns, tool_calls, getattr(response, "stop_reason", None), messages)
+
+    def _run_tools(self, blocks: list[Any]) -> list[dict[str, Any]]:
+        """Run one turn's tool calls: lanes (one per robot) concurrently, calls within a lane in order."""
+        lanes: dict[str, list[int]] = {}
+        for i, block in enumerate(blocks):
+            args = block.input if isinstance(block.input, dict) else {}
+            lanes.setdefault(self.registry.lane(block.name, args), []).append(i)
+        results: list[dict[str, Any] | None] = [None] * len(blocks)
+
+        def run_lane(indices: list[int]) -> None:
+            for i in indices:
+                results[i] = self._run_tool(blocks[i])
+
+        if not self.parallel_tools or len(lanes) == 1:
+            run_lane(list(range(len(blocks))))
+        else:
+            with ThreadPoolExecutor(max_workers=len(lanes), thread_name_prefix="agent-tool") as pool:
+                for future in [pool.submit(run_lane, indices) for indices in lanes.values()]:
+                    future.result()
+        return [r for r in results if r is not None]
 
     def _run_tool(self, block: Any) -> dict[str, Any]:
         args = block.input if isinstance(block.input, dict) else {}

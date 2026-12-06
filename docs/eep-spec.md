@@ -23,6 +23,13 @@ ogm schema --out schemas/
 - 坐标一律为归一化图像坐标 `[0, 1]`，`frame` 指明所属相机。
 - 时间单位为秒，取执行服务的时钟。
 
+MCP 侧的并发约定：
+
+- **并发与顺序。** 服务同时处理多个 `tools/call`。每台机器人有一条执行队列（带有效 `robot_id` 的调用进入该机器人的队列）：不同机器人的调用同时进行，同一机器人的调用按到达顺序依次执行。`eep_robot_stop` 和 `eep_robot_resume` 走单独的安全队列，从不排在正在执行的动作后面。其余调用进入一条公共队列。
+- **`robot_busy`。** 绕过队列直接并发调用 Harness 时，机器人仍在执行上一个动作，新的 `eep_execute` 会得到失败代码 `robot_busy`（结果为 `rejected`，可恢复）；`eep_wait` 返回 `conflict` 错误。
+- **进度。** 调用的 `params._meta.progressToken` 存在时，服务在调用排队和执行期间定期发送 `notifications/progress`（参考实现每 5 秒一次），`progress` 为提交以来经过的秒数并严格递增，`message` 说明是在排队还是在执行。
+- **取消。** 收到 `notifications/cancelled` 后，不再回复该请求。尚未开始的调用直接丢弃，不会执行；正在执行的 `eep_execute` 默认会急停对应的机器人（相当于 `eep_robot_stop`，其任务被暂停），因为被打断的动作不应在无人看管的情况下继续。`ogm mcp --on-cancel ignore` 改为让动作执行完。
+
 ## 2. Capability 契约
 
 `eep_capabilities` 返回 `CapabilityContract`：
