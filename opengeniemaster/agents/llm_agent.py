@@ -161,9 +161,13 @@ class ClaudeAgent:
         if not self.parallel_tools or len(lanes) == 1:
             run_lane(list(range(len(blocks))))
         else:
-            with ThreadPoolExecutor(max_workers=len(lanes), thread_name_prefix="agent-tool") as pool:
+            pool = ThreadPoolExecutor(max_workers=len(lanes), thread_name_prefix="agent-tool")
+            try:
                 for future in [pool.submit(run_lane, indices) for indices in lanes.values()]:
                     future.result()
+            finally:
+                # On Ctrl-C do not wait for robots still acting: the caller stops them (see `ogm agent`).
+                pool.shutdown(wait=False, cancel_futures=True)
         return [r for r in results if r is not None]
 
     def _run_tool(self, block: Any) -> dict[str, Any]:

@@ -154,9 +154,11 @@ The built-in agent turns on server-side `fallbacks: "default"`: when a safety cl
 A robot only needs a small HTTP/JSON execution service (`/eep/v0/execute`, `/observe`, `/check`, `/state`, `/stop`) to join the harness:
 
 1. Subclass `opengeniemaster.embodiment.service.RobotBackend`, call your VLA inference service, whole-body controller, and detectors from it, then start it with `serve()`. [examples/human_backend.py](examples/human_backend.py) is a runnable human-in-the-loop backend — an operator carries out each request by teleoperation and reports the result — so you can try the whole loop before connecting a policy.
-2. Write a fleet file ([examples/fleet.json](examples/fleet.json)) with each robot's model, endpoint, token, and calibration version, plus business records ([examples/records.json](examples/records.json)).
+2. Write a fleet file ([examples/fleet.json](examples/fleet.json)) with each robot's model, endpoint, token, and calibration version, plus business records ([examples/records.json](examples/records.json)). The catalog and places in the records may be objects keyed by id or lists, and attribute values may be numbers or booleans.
 3. Check the fleet with `ogm doctor --fleet examples/fleet.json`: it probes every robot service (reachable, token accepted, same protocol version, controls the robot it is configured as) and exits non-zero if anything fails.
-4. Start `ogm mcp --fleet examples/fleet.json --state-dir .ogm`.
+4. Start `ogm mcp --fleet examples/fleet.json --state-dir .ogm` for an external coding agent, or use the built-in agent directly: `ogm agent --fleet examples/fleet.json --state-dir .ogm "restock shelf A"`.
+
+An interruption never leaves a robot moving unattended: pressing Ctrl-C in `ogm agent`, or interrupting `ogm mcp` (including the SIGTERM a client sends to end it), stops every robot that is acting.
 
 Shared admission rejects a request when the robot is stopped, its calibration is invalid, the step's dependencies are not done, or a person has been seen in the workspace and the request does not declare a pause. `eep_robot_stop` is an emergency stop you can use at any time; when the robot's service does not confirm it, the result says `confirmed: false` and the harness keeps refusing requests to that robot, but it may still be moving, so keep a physical emergency stop within reach.
 

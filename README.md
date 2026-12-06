@@ -154,9 +154,11 @@ ogm reflect --state-dir .ogm --llm                   # 用 Claude 做反思
 机器人端只需实现一个很小的 HTTP/JSON 执行服务（`/eep/v0/execute`、`/observe`、`/check`、`/state`、`/stop`），即可接入 Harness：
 
 1. 继承 `opengeniemaster.embodiment.service.RobotBackend`，在其中调用你的 VLA 推理服务、全身控制器和检测器，然后用 `serve()` 启动服务。[examples/human_backend.py](examples/human_backend.py) 是一个可直接运行的人在回路后端：每个请求交给操作员遥操作完成并回报结果，适合在接入策略之前试跑整个闭环。
-2. 编写机队文件 [examples/fleet.json](examples/fleet.json)，填写机器人型号、端点、令牌和标定版本，以及业务记录 [examples/records.json](examples/records.json)。
+2. 编写机队文件 [examples/fleet.json](examples/fleet.json)，填写机器人型号、端点、令牌和标定版本，以及业务记录 [examples/records.json](examples/records.json)。业务记录里的商品目录和位置既可以写成以 ID 为键的对象，也可以写成列表；属性值可以是数字或布尔值。
 3. 用 `ogm doctor --fleet examples/fleet.json` 做上线前检查：逐台探测机器人执行服务（能否连通、令牌是否被接受、协议版本是否一致、控制的是否就是配置里的那台机器人），任一项失败即以非零码退出。
-4. 启动 `ogm mcp --fleet examples/fleet.json --state-dir .ogm`。
+4. 启动 `ogm mcp --fleet examples/fleet.json --state-dir .ogm` 交给外部编码 Agent，或直接用内置 Agent：`ogm agent --fleet examples/fleet.json --state-dir .ogm "把 A 货架补满"`。
+
+中断时不会让机器人无人看管地继续动作：在 `ogm agent` 里按 Ctrl-C，或者 `ogm mcp` 进程被中断、被客户端以 SIGTERM 结束时，正在执行动作的机器人都会被急停。
 
 共享准入会拒绝以下请求：机器人已停止、标定失效、依赖未完成，或已观测到有人进入工作区却未声明暂停。`eep_robot_stop` 可随时急停；若机器人端没有确认停止，返回结果里会是 `confirmed: false`，Harness 会继续拒绝发给这台机器人的请求，但它可能仍在运动，请确保实体急停触手可及。
 

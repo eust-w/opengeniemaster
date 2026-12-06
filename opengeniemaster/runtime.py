@@ -87,7 +87,7 @@ def harness_from_fleet_file(path: str | Path, *, state_dir: str | Path | None = 
         seen.add(row["robot_id"])
     base = Path(path).parent
     records_path = base / spec["records"] if isinstance(spec.get("records"), str) else None
-    records = BusinessRecords.from_dict(json.loads(records_path.read_text(encoding="utf-8"))) if records_path else BusinessRecords()
+    records = _load_records(records_path) if records_path else BusinessRecords()
     fleet = Fleet()
     for row in spec.get("robots", []):
         token = os.environ.get(row["token_env"]) if row.get("token_env") else None
@@ -103,3 +103,17 @@ def harness_from_fleet_file(path: str | Path, *, state_dir: str | Path | None = 
         fleet.add(robot)
     domains = [make_domain(spec.get("domain", "store"), records)]
     return Harness(domains=domains, fleet=fleet, state_dir=state_dir)
+
+
+def _load_records(path: Path) -> BusinessRecords:
+    """Business records named by a fleet file; errors name the file."""
+    from ._serde import SerdeError
+
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{path}: not valid JSON ({exc})") from None
+    try:
+        return BusinessRecords.from_dict(data)
+    except SerdeError as exc:
+        raise ValueError(f"{path}: {exc}") from None

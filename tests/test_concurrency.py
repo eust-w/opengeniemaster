@@ -386,6 +386,26 @@ class MCPConcurrencyTest(unittest.TestCase):
         self.thread.join(5)
         self.assertTrue(self.out.responses()[1]["result"]["structuredContent"]["success"])
 
+    def test_interrupting_the_server_stops_robots_that_are_acting(self):
+        h, _, adapter = gated_sim()
+        server = MCPServer(h, progress_interval=0.05)
+        out = Sink()
+
+        def stdin():
+            yield json.dumps(call(1, "eep_execute", go("wh-01", "storage"))) + "\n"
+            adapter.started["wh-01"].wait(5)
+            raise KeyboardInterrupt  # Ctrl-C, or SIGTERM turned into one by `ogm mcp`
+
+        t, result = in_thread(server.serve, stdin(), out)
+        deadline = time.monotonic() + 5
+        while h.fleet.get("wh-01").status != "stopped" and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(h.fleet.get("wh-01").status, "stopped")
+        self.assertIn("MCP server interrupted", h.events.of_type("stop")[-1]["data"]["reason"])
+        adapter.gates["wh-01"].set()
+        t.join(5)
+        self.assertIsInstance(result.get("error"), KeyboardInterrupt)
+
     def test_lanes(self):
         h, _ = sim("restocking")
         registry = ToolRegistry(h)

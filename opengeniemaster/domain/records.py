@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from .._serde import from_dict, to_dict
+from .._serde import SerdeError, from_dict, to_dict
 
 
 def slot_center(slots: list[str], slot: str) -> tuple[float, float]:
@@ -134,4 +134,53 @@ class BusinessRecords:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "BusinessRecords":
+        """Build records from JSON, accepting the shapes people write by hand.
+
+        ``catalog`` and ``places`` may be objects keyed by sku / loc_id (the key fills in a missing
+        ``sku`` / ``loc_id``) or lists of entries. Attribute values may be numbers or booleans
+        (``"volume_ml": 330``); they are stored as text, as matching works on words.
+        """
+        if not isinstance(data, dict):
+            return from_dict(cls, data)  # reports the type error with its path
+        data = dict(data)
+        data["catalog"] = _keyed(data.get("catalog"), "sku", "catalog")
+        data["places"] = _keyed(data.get("places"), "loc_id", "places")
+        for item in data["catalog"].values() if isinstance(data["catalog"], dict) else ():
+            attrs = item.get("attributes") if isinstance(item, dict) else None
+            if isinstance(attrs, dict):
+                item["attributes"] = {k: _text(v) for k, v in attrs.items()}
         return from_dict(cls, data)
+
+
+def _keyed(value: Any, key: str, name: str) -> Any:
+    """``{id: entry}`` or ``[entry, ...]`` -> ``{id: entry}`` with the id inside each entry."""
+    if value is None:
+        return {}
+    if isinstance(value, list):
+        out: dict[str, Any] = {}
+        for i, entry in enumerate(value):
+            if not isinstance(entry, dict) or not isinstance(entry.get(key), str) or not entry[key]:
+                raise SerdeError(f"BusinessRecords.{name}[{i}]: each entry needs a '{key}'")
+            if entry[key] in out:
+                raise SerdeError(f"BusinessRecords.{name}[{i}]: duplicate {key} '{entry[key]}'")
+            out[entry[key]] = dict(entry)
+        return out
+    if isinstance(value, dict):
+        out = {}
+        for k, entry in value.items():
+            if isinstance(entry, dict):
+                entry = dict(entry)
+                entry.setdefault(key, k)
+                if entry[key] != k:
+                    raise SerdeError(f"BusinessRecords.{name}.{k}: {key} is '{entry[key]}', expected the key '{k}'")
+            out[k] = entry
+        return out
+    return value  # anything else: let from_dict report it
+
+
+def _text(value: Any) -> Any:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return value

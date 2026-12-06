@@ -267,12 +267,29 @@ class MCPServer:
                     self._send(_error(None, PARSE_ERROR, f"parse error: {exc}"))
                     continue
                 self._receive(message)
+        except KeyboardInterrupt:
+            # The server is being shut down (Ctrl-C, or SIGTERM from `ogm mcp`) while robots may be acting:
+            # nobody will read their results, so stop them instead of letting them move unattended.
+            self.halt_acting("MCP server interrupted")
+            raise
         finally:
             # The client closed stdin: finish what is queued or running and send its answers, then stop.
             for lane in list(self._lanes.values()):
                 lane.shutdown(wait=True)
             self._done.set()
             ticker.join(timeout=5)
+
+    def halt_acting(self, reason: str) -> list[str]:
+        """Stop every robot that is performing an action right now; returns their ids."""
+        stopped = []
+        for robot_id in sorted(self.harness.busy_robots()):
+            log.warning("%s while %s was acting: stopping it", reason, robot_id)
+            try:
+                self.harness.stop_robot(robot_id, reason)
+                stopped.append(robot_id)
+            except Exception as exc:  # pragma: no cover - keep stopping the others
+                log.error("could not stop %s: %s", robot_id, exc)
+        return stopped
 
     def _receive(self, message: Any) -> None:
         if isinstance(message, dict) and message.get("jsonrpc") == "2.0":

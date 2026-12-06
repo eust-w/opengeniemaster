@@ -113,6 +113,13 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         harness = harness_from_fleet_file(args.fleet, state_dir=_state(args))
     else:
         harness, _ = _sim_harness(args)
+    import signal
+
+    def terminate(signum: int, frame: Any) -> None:  # MCP clients end a stdio server with SIGTERM
+        raise KeyboardInterrupt
+
+    with contextlib.suppress(ValueError):  # only possible on the main thread
+        signal.signal(signal.SIGTERM, terminate)
     MCPServer(harness, on_cancel=args.on_cancel).serve()
     return 0
 
@@ -120,8 +127,20 @@ def cmd_mcp(args: argparse.Namespace) -> int:
 def cmd_agent(args: argparse.Namespace) -> int:
     from .agents.llm_agent import ClaudeAgent
 
-    harness, scenario = _sim_harness(args)
-    goal = args.goal or (scenario.tasks[0].goal if scenario.tasks else "Inspect the store and report what needs restocking.")
+    scenario = None
+    if args.fleet:
+        from .runtime import harness_from_fleet_file
+
+        if not args.goal:
+            print("error: give the goal for the robots, e.g. ogm agent --fleet fleet.json \"restock shelf A\"", file=sys.stderr)
+            return 2
+        harness = harness_from_fleet_file(args.fleet, state_dir=_state(args))
+        goal = args.goal
+        print(f"Driving {len(list(harness.fleet))} real robots from {args.fleet}. Keep a physical emergency stop within reach; "
+              "Ctrl-C stops the agent and every robot that is acting.", file=sys.stderr)
+    else:
+        harness, scenario = _sim_harness(args)
+        goal = args.goal or (scenario.tasks[0].goal if scenario.tasks else "Inspect the store and report what needs restocking.")
 
     def on_event(kind: str, data: dict[str, Any]) -> None:
         if kind == "tool_use":
@@ -133,10 +152,27 @@ def cmd_agent(args: argparse.Namespace) -> int:
 
     agent = ClaudeAgent(harness, model=args.model, effort=args.effort, max_turns=args.max_turns, max_tokens=args.max_tokens,
                         on_event=on_event)
-    run = agent.run(goal)
+    already_stopped = {r.robot_id for r in harness.fleet if r.status == "stopped"}
+    try:
+        run = agent.run(goal)
+    except KeyboardInterrupt:
+        # An interrupted agent must not leave robots acting unattended. The harness stops a robot whose action the
+        # interrupt landed in; robots acting on other threads are stopped here.
+        for robot_id in sorted(harness.busy_robots()):
+            harness.stop_robot(robot_id, "agent interrupted (Ctrl-C)")
+        for robot in harness.fleet:
+            if robot.status == "stopped" and robot.robot_id not in already_stopped:
+                stops = [e["data"] for e in harness.events.of_type("stop") if e["data"].get("robot_id") == robot.robot_id]
+                confirmed = bool(stops and stops[-1].get("confirmed"))
+                note = "" if confirmed else " (NOT confirmed by the robot: use its physical emergency stop)"
+                print(f"!! stopped {robot.robot_id}{note}", file=sys.stderr)
+        raise
     print(run.final_text)
-    grade = scenario.grade()
-    print(f"\n[ground truth] success={grade.success} completion={grade.completion:.2f} tool_calls={run.tool_calls}", file=sys.stderr)
+    if scenario is not None:
+        grade = scenario.grade()
+        print(f"\n[ground truth] success={grade.success} completion={grade.completion:.2f} tool_calls={run.tool_calls}", file=sys.stderr)
+    else:
+        print(f"\n[run] turns={run.turns} tool_calls={run.tool_calls} stop_reason={run.stop_reason}", file=sys.stderr)
     return 0
 
 
@@ -323,9 +359,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="when the client cancels a running eep_execute: stop the robot (default) or let the action finish")
     sp.set_defaults(func=cmd_mcp)
 
-    sp = sub.add_parser("agent", help="run the built-in Claude agent on a simulated scenario (needs the anthropic SDK)")
+    sp = sub.add_parser("agent", help="run the built-in Claude agent on a simulated scenario or a real fleet (needs the anthropic SDK)")
     sim_opts(sp)
     sp.add_argument("goal", nargs="?", default=None)
+    sp.add_argument("--fleet", default=None, help="JSON fleet file: drive real robots (HTTP execution services) instead of a simulation")
     sp.add_argument("--model", default="claude-opus-5-5")
     sp.add_argument("--effort", default="high", choices=["low", "medium", "high", "xhigh", "max"])
     sp.add_argument("--max-turns", type=_positive_int, default=60)

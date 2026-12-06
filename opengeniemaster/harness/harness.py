@@ -141,11 +141,21 @@ class Harness:
             self.counters["wait"] += 1
         try:
             robot.adapter.wait(robot, seconds)
+        except KeyboardInterrupt:
+            self._halt_interrupted(robot)
+            raise
         finally:
             with self._lock:
                 self._inflight.pop(robot_id, None)
         self.events.emit("wait", self.now(robot_id), {"robot_id": robot_id, "seconds": seconds})
         return {"robot_id": robot_id, "t": round(self.now(robot_id), 2)}
+
+    def _halt_interrupted(self, robot: RobotInstance) -> None:
+        """The process is being interrupted while the robot acts: stop it rather than leave it moving unattended."""
+        try:
+            self.stop_robot(robot.robot_id, "interrupted while acting (KeyboardInterrupt)")
+        except Exception:  # pragma: no cover - the interrupt is what matters; the stop is best effort
+            pass
 
     def busy_robots(self) -> dict[str, str]:
         """Robots performing an action right now, with the request each one is executing."""
@@ -487,7 +497,11 @@ class Harness:
             return ex
         robot, req = ex.robot, ex.req
         try:
-            fb = robot.adapter.execute(robot, req, ex.mode)  # the robot moves: the harness lock is not held
+            try:
+                fb = robot.adapter.execute(robot, req, ex.mode)  # the robot moves: the harness lock is not held
+            except KeyboardInterrupt:
+                self._halt_interrupted(robot)
+                raise
             raw = fb.to_dict()  # what the robot reported, before the harness applies criteria
             fb.request_id = req.request_id or ""
             fb.task_id, fb.step_id = req.task_id, req.step_id

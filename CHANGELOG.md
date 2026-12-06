@@ -11,6 +11,8 @@ This file records every notable change to OpenGenieMaster. The format follows [K
 - `ogm robot-service --token-env` (default `OGM_ROBOT_TOKEN`) so that the token does not appear in the process list.
 - Ruff lint configuration and a CI lint job.
 - Python 3.14 is tested in CI and listed in the package classifiers.
+- `ogm agent --fleet fleet.json "goal"`: the built-in Claude agent can drive real robots, not only simulated scenarios (with `--state-dir` for persistence).
+- Business records accept the shapes people write by hand: `catalog` and `places` as lists or as objects keyed by id (the key fills in a missing `sku` / `loc_id`), and numeric or boolean attribute values. Mistakes name the entry, and a fleet file's records errors name the file.
 - Concurrent multi-robot execution. The harness is thread-safe and never holds its lock while a robot moves, so robots act at the same time; a robot still acting answers a second action with `robot_busy`, and `observe` and `stop_robot` never wait for a running action. `Harness.busy_robots()` lists who is acting.
 - The MCP server answers tool calls concurrently, in one ordering lane per robot (calls for one robot keep their order; stop and resume have their own lane and never queue behind an action). It sends `notifications/progress` while a call with a `progressToken` waits and runs, and handles `notifications/cancelled`: a call that has not started is dropped, and a running `eep_execute` stops its robot (`ogm mcp --on-cancel stop|ignore`, default `stop`). Calls still running when the client closes stdin are answered before the server exits.
 - The built-in Claude agent runs one turn's tool calls for different robots concurrently, with the same lanes (`ClaudeAgent(parallel_tools=False)` turns it off), and the operator prompt asks agents to issue calls for different robots together.
@@ -29,6 +31,7 @@ This file records every notable change to OpenGenieMaster. The format follows [K
 
 ### Fixed
 
+- An interruption could leave a robot moving unattended. Ctrl-C while an action is running stops that robot (the harness does this for any `KeyboardInterrupt` during `execute` or `wait`), `ogm agent` also stops robots acting on other threads, and `ogm mcp` stops every acting robot when it is interrupted or ended with SIGTERM.
 - Built-in Claude agent (`ogm agent`): turns are now streamed with a 64,000-token output cap (was 16,000, non-streaming). At high effort, thinking counts toward the cap, so a hard turn could be cut off and end the run; a long turn could also run into an HTTP timeout. New `--max-tokens` option.
 - Built-in Claude agent: a turn cut off by the token cap while calling tools no longer ends silently; the truncated tool call is never run, and the run reports `max_tokens`.
 - Missing Claude API credentials and failed API requests ended `ogm agent` and `ogm reflect --llm` in a traceback; they now print one line, such as `error: no Claude API credentials found: set ANTHROPIC_API_KEY or run \`ant auth login\``.
