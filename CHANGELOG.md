@@ -4,6 +4,18 @@ This file records every notable change to OpenGenieMaster. The format follows [K
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-06
+
+The first release published to PyPI (0.1.0 was tagged on GitHub, but its upload to PyPI failed). This release makes the real-robot path safe to run unattended: robots act concurrently, an action never runs twice, an interruption never leaves a robot moving, and long-running deployments no longer slow down as history accumulates.
+
+### Upgrading from 0.1.0
+
+- Do not let 0.1.0 and 0.2.0 processes share one state directory: 0.1.0 does not understand the compacted `records.jsonl` (it has a header line) and would read it wrongly. Upgrade every process that uses the directory together.
+- `execute` events in `events.jsonl` carry the task summary as `data.continuity`; `data.feedback` no longer contains `continuity`. Scripts that read `feedback.continuity` from the log must read the top-level field.
+- `TemporaryMemory.records` and `query()` cover the live records only; use `iter_all()` or `query(include_archived=True)` to include archived ones.
+- Robot services built on `RobotService` serialize actions and deduplicate by `request_id` without code changes. A service that implements the HTTP contract itself should do both before it advertises `idempotent_execute` in `/health`.
+- `ExecutionAdapter.stop()` and `resume()` should return whether the robot confirmed; adapters that return `None` are treated as confirmed.
+
 ### Added
 
 - `ogm doctor`: pre-flight checks of the installation and state directory and, with `--fleet`, of every robot service (reachable, token accepted, protocol version, robot id, calibration). Exits non-zero when a check fails; `--json` for machine-readable output.
@@ -22,7 +34,7 @@ This file records every notable change to OpenGenieMaster. The format follows [K
 
 ### Changed
 
-- `HttpAdapter` retries idempotent calls (observe, check, state, health, stop, resume) with exponential backoff on transport errors and 5xx answers; `execute` is never retried. `state` is cached for 0.5 s, so the harness clock no longer costs one HTTP request per robot per event.
+- `HttpAdapter` retries idempotent calls (observe, check, state, health, stop, resume) with exponential backoff on transport errors and 5xx answers; `execute` is retried only against services that deduplicate it (see Fixed). `state` is cached for 0.5 s, so the harness clock no longer costs one HTTP request per robot per event.
 - `Harness.execute` is about 1.6x faster: serialization caches dataclass fields per type, and the task snapshot attached to feedback is made by a tree copy instead of `copy.deepcopy`. Results are unchanged.
 - `execute` events log a task summary under `continuity` instead of the full task snapshot inside `feedback`, which roughly halves the event log and stops it growing with the number of steps. Feedback returned to agents still carries the full snapshot; replay and dataset export are unaffected.
 - `ogm doctor` probes all robots concurrently, so unreachable robots no longer add up their timeouts.
@@ -70,5 +82,6 @@ First public release.
   - policy-training data export.
 - The `ogm` command line, docs (architecture mapping, EEP specification, benchmarks, research notes), an English README, community files, CI, and a release workflow that publishes to PyPI through Trusted Publishing.
 
-[Unreleased]: https://github.com/eust-w/opengeniemaster/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/eust-w/opengeniemaster/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/eust-w/opengeniemaster/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/eust-w/opengeniemaster/releases/tag/v0.1.0
